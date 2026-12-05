@@ -25,7 +25,19 @@ pub struct Network {
     pub chain_id: u64,
     pub dencun_fork_slot: u32,
     pub epoch: u32,
+    /// The activation times of the forks of the network, as Unix times in seconds. Each one is a
+    /// block time boundary (see `slots_processor::block_time_boundaries`). Blobscan refuses a
+    /// boundary at a time that is not a full hour or a fork activation time of its chain. Thus
+    /// this list must have only the forks that Blobscan knows for the chain (`@blobscan/chains`).
+    pub fork_activation_times: &'static [u64],
 }
+
+// The activation times of the forks that change the blob parameters: Dencun, Pectra, BPO1 and
+// BPO2. They are the same as the `activationDate` values of `@blobscan/chains`.
+const MAINNET_FORK_ACTIVATION_TIMES: [u64; 4] = [1710338135, 1746612311, 1765290071, 1767747671];
+const SEPOLIA_FORK_ACTIVATION_TIMES: [u64; 4] = [1706655072, 1741159776, 1761017184, 1761607008];
+const HOODI_FORK_ACTIVATION_TIMES: [u64; 4] = [1742213400, 1742999832, 1762365720, 1762955544];
+const GNOSIS_FORK_ACTIVATION_TIMES: [u64; 2] = [1710181820, 1746021820];
 
 impl Network {
     /// Construct a `Network` from a known network with baked-in params.
@@ -36,42 +48,49 @@ impl Network {
                 chain_id: 1,
                 dencun_fork_slot: 8_626_176, // epoch 269_568
                 epoch: 269_568,
+                fork_activation_times: &MAINNET_FORK_ACTIVATION_TIMES,
             },
             EVMNetworkName::Goerli => Network {
                 name: name.into(),
                 chain_id: 5,
                 dencun_fork_slot: 7_413_760, // epoch 231_680
                 epoch: 231_680,
+                fork_activation_times: &[],
             },
             EVMNetworkName::Sepolia => Network {
                 name: name.into(),
                 chain_id: 11155111,
                 dencun_fork_slot: 4_243_456, // epoch 132_608
                 epoch: 132_608,
+                fork_activation_times: &SEPOLIA_FORK_ACTIVATION_TIMES,
             },
             EVMNetworkName::Holesky => Network {
                 name: name.into(),
                 chain_id: 17000,
                 dencun_fork_slot: 950_272, // epoch 29_696
                 epoch: 29_696,
+                fork_activation_times: &[],
             },
             EVMNetworkName::Hoodi => Network {
                 name: name.into(),
                 chain_id: 560_048,
                 dencun_fork_slot: 0,
                 epoch: 0,
+                fork_activation_times: &HOODI_FORK_ACTIVATION_TIMES,
             },
             EVMNetworkName::Gnosis => Network {
                 name: name.into(),
                 chain_id: 100,
                 dencun_fork_slot: 14_237_696, // epoch 889_856
                 epoch: 889_856,
+                fork_activation_times: &GNOSIS_FORK_ACTIVATION_TIMES,
             },
             EVMNetworkName::Chiado => Network {
                 name: name.into(),
                 chain_id: 10_200,
                 dencun_fork_slot: 8_265_728, // epoch 516_608
                 epoch: 516_608,
+                fork_activation_times: &[],
             },
         }
     }
@@ -83,6 +102,7 @@ impl Network {
             chain_id,
             dencun_fork_slot,
             epoch,
+            fork_activation_times: &[],
         }
     }
 }

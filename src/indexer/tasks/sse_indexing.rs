@@ -650,6 +650,7 @@ mod tests {
                 chain_id: 1,
                 dencun_fork_slot: 0,
                 epoch: 0,
+                fork_activation_times: &[],
             },
             settings: Arc::new(SyncingSettings {
                 concurrency: 1,

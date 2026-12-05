@@ -88,3 +88,29 @@ fails the block attempt. Failed transaction execution does not remove its fees.
 Deploy the Blobscan database migration and compatible ingestion API before
 this indexer version. Historical records can be updated with the monorepo's
 RPC backfill command without downloading blobs again.
+
+### Block time boundaries
+
+Blobscan stores only the blocks with blobs. The blob space metrics also need
+the number of blocks without blobs. For this, the indexer sends block time
+boundaries to `PUT /indexer/block-time-boundaries`.
+
+A boundary time is a full UTC hour or a fork activation time of the network.
+Its boundary is the last execution block before that time: its number, hash and
+timestamp. The indexer sends it when it gets to the first block at or after the
+boundary time, after it indexed the slots before that block. When it syncs back,
+it sends the boundary when it gets to the block before the boundary time. If a
+gap between two blocks has more than one boundary time, each one gets the same
+block.
+
+The first block of a range gets its parent from the execution client, so a
+boundary between two ranges is not lost. From Gloas on, the number and the
+timestamp of a payload also come from the execution client. After a reorg, the
+indexer sends the boundaries of the new blocks again, and Blobscan replaces the
+old ones.
+
+Blobscan refuses a boundary time that is not a full hour or a fork activation
+time that it knows. The fork activation times of each network are in
+`src/network.rs`. They must agree with `@blobscan/chains`. Devnets and networks
+without fork activation times get only the full hours. Deploy the Blobscan API
+with this endpoint before this indexer version.

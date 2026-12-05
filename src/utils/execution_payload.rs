@@ -66,6 +66,8 @@ mod tests {
             Some(block_number) => BlockExecutionPayload::InBody {
                 block_hash: B256::repeat_byte(0x07),
                 block_number,
+                parent_hash: B256::repeat_byte(0x06),
+                timestamp: 12,
             },
             None => BlockExecutionPayload::Bid {
                 block_hash: B256::repeat_byte(0x07),
