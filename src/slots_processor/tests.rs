@@ -220,6 +220,8 @@ fn harness_with_receipts(
 
     let payloads = Arc::new(Mutex::new(vec![]));
     let payload_sink = payloads.clone();
+    // Blobscan has no blocks. Only the reorg handling asks for them.
+    blobscan.expect_get_block().returning(|_| ready(Ok(None)));
     blobscan
         .expect_index()
         .returning(move |block, transactions, blobs| {
@@ -529,7 +531,10 @@ async fn canonical_path_to(blobscan_block: BlobscanBlock) -> Option<Vec<(B256, B
     let h = harness(beacon, vec![]);
 
     h.processor
-        .get_canonical_block_path(&blobscan_block, B256::repeat_byte(0xd0))
+        .get_canonical_block_path(
+            PathEnd::BlobscanBlock(&blobscan_block),
+            B256::repeat_byte(0xd0),
+        )
         .await
         .unwrap()
         .map(|path| {
@@ -597,11 +602,11 @@ async fn a_pre_gloas_match_does_not_need_the_parent() {
     let path = h
         .processor
         .get_canonical_block_path(
-            &BlobscanBlock {
+            PathEnd::BlobscanBlock(&BlobscanBlock {
                 hash: PAYLOAD_HASH,
                 number: 11942470,
                 slot: SLOT,
-            },
+            }),
             head_root,
         )
         .await
@@ -803,6 +808,117 @@ async fn a_reorg_to_a_sibling_that_keeps_the_parent_full_does_nothing() {
     .await;
 
     assert!(calls.is_empty(), "{calls:?}");
+}
+
+/// A pre-Gloas block without blobs at `slot`, with parent `parent` and payload `hash`.
+fn block_without_blobs(slot: u32, parent: B256, hash: u8) -> BeaconBlock {
+    BeaconBlock {
+        blob_kzg_commitments: None,
+        execution_payload: Some(BlockExecutionPayload::InBody {
+            block_hash: B256::repeat_byte(hash),
+            block_number: hash as u32,
+        }),
+        parent_root: parent,
+        slot,
+    }
+}
+
+/// The chain is A <- B <- C. The processor processed A, and the head event of B was lost. B
+/// has blobs. Blobscan has no blocks in the slots before A, so the reorg handling finds no
+/// Blobscan block. C is on the chain of A, so B is indexed before C.
+#[tokio::test(start_paused = true)]
+async fn a_skipped_block_is_indexed_when_blobscan_has_no_recent_blocks() {
+    let blobs = vec![blob(31), blob(32)];
+    let commitments: Vec<_> = blobs.iter().map(commitment_of).collect();
+    let raw = blobs.clone();
+    let root_a = B256::repeat_byte(0xa0);
+    let root_c = B256::repeat_byte(0xc0);
+    let mut beacon = MockCommonBeaconClient::new();
+
+    expect_blocks(
+        &mut beacon,
+        vec![
+            (
+                root_a,
+                block_without_blobs(SLOT - 1, B256::repeat_byte(0x90), 0x0a),
+            ),
+            (
+                CHILD_ROOT,
+                BeaconBlock {
+                    parent_root: root_a,
+                    ..pre_gloas_block(commitments.clone())
+                },
+            ),
+            (root_c, block_without_blobs(SLOT + 1, CHILD_ROOT, 0x0c)),
+        ],
+    );
+    beacon
+        .expect_get_blobs()
+        .times(1)
+        .returning(move |_| ready(Ok(Some(raw.clone()))));
+
+    let mut h = harness(beacon, vec![execution_block_json(&commitments)]);
+    h.processor.last_processed_block = Some(BlockHeader {
+        root: root_a,
+        parent_root: B256::repeat_byte(0x90),
+        slot: SLOT - 1,
+    });
+
+    h.processor
+        .process_block_header(
+            BlockHeader {
+                root: root_c,
+                parent_root: CHILD_ROOT,
+                slot: SLOT + 1,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(h.indexed.lock().unwrap().len(), 1);
+}
+
+/// A real reorg: the old head A2 is not on the chain of the new head C. Blobscan has no blocks
+/// in the slots before A2, so there is nothing to rewind, and nothing is indexed.
+#[tokio::test(start_paused = true)]
+async fn a_reorg_without_recent_blobscan_blocks_indexes_nothing() {
+    let root_a = B256::repeat_byte(0xa0);
+    let root_c = B256::repeat_byte(0xc0);
+    let mut beacon = MockCommonBeaconClient::new();
+
+    expect_blocks(
+        &mut beacon,
+        vec![
+            (
+                root_a,
+                block_without_blobs(SLOT - 1, B256::repeat_byte(0x90), 0x0a),
+            ),
+            (CHILD_ROOT, block_without_blobs(SLOT, root_a, 0x0b)),
+            (root_c, block_without_blobs(SLOT + 1, CHILD_ROOT, 0x0c)),
+        ],
+    );
+
+    let mut h = harness(beacon, vec![]);
+    h.processor.last_processed_block = Some(BlockHeader {
+        root: B256::repeat_byte(0xa2),
+        parent_root: B256::repeat_byte(0x90),
+        slot: SLOT - 1,
+    });
+
+    h.processor
+        .process_block_header(
+            BlockHeader {
+                root: root_c,
+                parent_root: CHILD_ROOT,
+                slot: SLOT + 1,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert!(h.indexed.lock().unwrap().is_empty());
 }
 
 /// A route memory of its own, so tests do not share the process wide one.
