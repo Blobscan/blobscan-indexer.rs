@@ -2,13 +2,16 @@ name: Chain forks
 
 # Makes sure that the fork activation times in src/network.rs are the same as the fork list of
 # Blobscan. Blobscan refuses a block time boundary at a fork time that it does not know, and the
-# indexer then stops. The job runs each day too, because a change in Blobscan alone can make the
-# two lists different.
+# indexer then stops. On a pull request, the job runs only when the fork list or this file changes.
+# The job runs each day too, because a change in Blobscan alone can make the two lists different.
 
 on:
   pull_request:
     branches:
       - master
+    paths:
+      - src/network.rs
+      - .github/workflows/chain-forks.yml
   schedule:
     - cron: "0 6 * * *"
   workflow_dispatch:
