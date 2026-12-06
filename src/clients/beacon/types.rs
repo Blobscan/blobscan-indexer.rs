@@ -59,8 +59,13 @@ pub struct Block {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockExecutionPayload {
     /// Before Gloas (EIP-7732, ePBS): the payload is in the beacon block body. The block has the
-    /// hash and the number of the payload.
-    InBody { block_hash: B256, block_number: u32 },
+    /// hash, the number, the parent hash and the timestamp (Unix time in seconds) of the payload.
+    InBody {
+        block_hash: B256,
+        block_number: u32,
+        parent_hash: B256,
+        timestamp: u64,
+    },
     /// Gloas and after: the body has a signed bid. The bid gives the hash of the payload, but not
     /// its number (ask the execution client for the number). The builder can keep the payload
     /// and not send it. Only the child block shows if the payload became part of the chain.
@@ -124,6 +129,9 @@ pub struct ExecutionPayload {
     pub block_hash: B256,
     #[serde(deserialize_with = "deserialize_u32")]
     pub block_number: u32,
+    pub parent_hash: B256,
+    #[serde(deserialize_with = "deserialize_u64")]
+    pub timestamp: u64,
 }
 
 #[derive(Deserialize, Debug)]
@@ -362,6 +370,8 @@ impl TryFrom<BlockResponse> for Block {
                         .map(|payload| BlockExecutionPayload::InBody {
                             block_hash: payload.block_hash,
                             block_number: payload.block_number,
+                            parent_hash: payload.parent_hash,
+                            timestamp: payload.timestamp,
                         }),
                     body.blob_kzg_commitments,
                 )
@@ -469,7 +479,7 @@ mod block_tests {
 
     fn payload_body() -> String {
         format!(
-            r#"{{"execution_payload":{{"block_hash":"{BLOCK_HASH}","block_number":"11942470"}},"blob_kzg_commitments":["{COMMITMENT_0}"]}}"#
+            r#"{{"execution_payload":{{"block_hash":"{BLOCK_HASH}","block_number":"11942470","parent_hash":"{PARENT_BLOCK_HASH}","timestamp":"1762364412"}},"blob_kzg_commitments":["{COMMITMENT_0}"]}}"#
         )
     }
 
@@ -504,7 +514,9 @@ mod block_tests {
             block.execution_payload,
             Some(BlockExecutionPayload::InBody {
                 block_hash: BLOCK_HASH.parse().unwrap(),
-                block_number: 11942470
+                block_number: 11942470,
+                parent_hash: PARENT_BLOCK_HASH.parse().unwrap(),
+                timestamp: 1762364412,
             })
         );
         assert_eq!(block.blob_kzg_commitments.unwrap().len(), 1);
@@ -514,7 +526,7 @@ mod block_tests {
     #[test]
     fn a_pre_gloas_block_ignores_a_bid_field() {
         let body = format!(
-            r#"{{"execution_payload":{{"block_hash":"{BLOCK_HASH}","block_number":"1"}},"signed_execution_payload_bid":{{"message":{{"parent_block_hash":"{PARENT_ROOT}","block_hash":"{PARENT_ROOT}","blob_kzg_commitments":[]}}}}}}"#
+            r#"{{"execution_payload":{{"block_hash":"{BLOCK_HASH}","block_number":"1","parent_hash":"{PARENT_BLOCK_HASH}","timestamp":"12"}},"signed_execution_payload_bid":{{"message":{{"parent_block_hash":"{PARENT_ROOT}","block_hash":"{PARENT_ROOT}","blob_kzg_commitments":[]}}}}}}"#
         );
 
         let block = block_from("electra", &body);
@@ -523,7 +535,9 @@ mod block_tests {
             block.execution_payload,
             Some(BlockExecutionPayload::InBody {
                 block_hash: BLOCK_HASH.parse().unwrap(),
-                block_number: 1
+                block_number: 1,
+                parent_hash: PARENT_BLOCK_HASH.parse().unwrap(),
+                timestamp: 12,
             })
         );
     }
@@ -601,6 +615,8 @@ mod block_tests {
             execution_payload: Some(BlockExecutionPayload::InBody {
                 block_hash: B256::repeat_byte(0x02),
                 block_number: 1,
+                parent_hash: B256::repeat_byte(0x01),
+                timestamp: 12,
             }),
             ..bid_block(0, 0)
         };

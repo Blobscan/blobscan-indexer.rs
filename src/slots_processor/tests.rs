@@ -15,15 +15,20 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::{
+    clients::execution::ExecutionBlockHeader,
     clients::{
         beacon::{
             types::{Block as BeaconBlock, BlockExecutionPayload, KzgCommitment},
             MockCommonBeaconClient,
         },
-        blobscan::{types::BlobscanBlock, MockCommonBlobscanClient},
+        blobscan::{
+            types::{BlobscanBlock, BlockTimeBoundary},
+            MockCommonBlobscanClient,
+        },
     },
     context::{CommonContext, SyncingSettings},
     network::{Network, NetworkName},
+    synchronizer::{error::SynchronizerError, CommonSynchronizer, SynchronizerBuilder},
     utils::kzg::{compute_blob_proof, PLACEHOLDER_PROOF},
 };
 
@@ -153,6 +158,8 @@ fn pre_gloas_block(commitments: Vec<KzgCommitment>) -> BeaconBlock {
         execution_payload: Some(BlockExecutionPayload::InBody {
             block_hash: PAYLOAD_HASH,
             block_number: 11942470,
+            parent_hash: OLDER_PAYLOAD_HASH,
+            timestamp: 1762364412,
         }),
         ..gloas_block(commitments)
     }
@@ -257,6 +264,7 @@ fn harness_with_receipts(
             chain_id: 11155111,
             dencun_fork_slot: 0,
             epoch: 0,
+            fork_activation_times: &[],
         },
         settings: Arc::new(SyncingSettings {
             concurrency: 1,
@@ -682,15 +690,44 @@ fn header(root: u8, parent: u8, slot: u32) -> BlockHeader {
     }
 }
 
+/// What the processor sent to Blobscan in a reorg test.
+#[derive(Debug, Default)]
+struct ReorgOutcome {
+    /// The calls to `handle_reorg`, as (rewound, forwarded).
+    calls: Vec<(Vec<B256>, Vec<B256>)>,
+    boundaries: Vec<BlockTimeBoundary>,
+}
+
 /// Runs `process_block_header` for `new_head`, after the processor processed `old_head`.
-/// Blobscan has the payloads in `blobscan_blocks`, as (slot, hash). Returns the calls to
-/// `handle_reorg`, as (rewound, forwarded).
-async fn handle_reorg_calls(
+/// Blobscan has the payloads in `blobscan_blocks`, as (slot, hash). The execution client answers
+/// `eth_getBlockByHash` with `execution_blocks`, in that order (see `execution_header`).
+async fn handle_reorg(
     chain: Vec<(B256, BeaconBlock)>,
     blobscan_blocks: Vec<(u32, u8)>,
+    execution_blocks: Vec<Value>,
     old_head: BlockHeader,
     new_head: BlockHeader,
-) -> Vec<(Vec<B256>, Vec<B256>)> {
+) -> ReorgOutcome {
+    handle_reorg_after(
+        chain,
+        blobscan_blocks,
+        execution_blocks,
+        old_head,
+        None,
+        new_head,
+    )
+    .await
+}
+
+/// `handle_reorg`, for a processor whose last execution block is `last_execution_block`.
+async fn handle_reorg_after(
+    chain: Vec<(B256, BeaconBlock)>,
+    blobscan_blocks: Vec<(u32, u8)>,
+    execution_blocks: Vec<Value>,
+    old_head: BlockHeader,
+    last_execution_block: Option<ExecutionBlockHeader>,
+    new_head: BlockHeader,
+) -> ReorgOutcome {
     let mut beacon = MockCommonBeaconClient::new();
     let mut blobscan = MockCommonBlobscanClient::new();
     let calls = Arc::new(Mutex::new(vec![]));
@@ -716,18 +753,27 @@ async fn handle_reorg_calls(
 
             ready(Ok(()))
         });
+    // The processor finds the boundaries. Only the synchronizer sends them.
+    blobscan.expect_index_block_time_boundaries().never();
     // The blocks in these tests have no blobs, so nothing is indexed.
     blobscan.expect_index().never();
+
+    let asserter = Asserter::new();
+
+    for block in &execution_blocks {
+        asserter.push_success(block);
+    }
 
     let context = TestContext {
         beacon: Arc::new(beacon),
         blobscan: Arc::new(blobscan),
-        provider: Arc::new(ProviderBuilder::new().connect_mocked_client(Asserter::new())),
+        provider: Arc::new(ProviderBuilder::new().connect_mocked_client(asserter.clone())),
         network: Network {
             name: NetworkName::Devnet,
             chain_id: 11155111,
             dencun_fork_slot: 0,
             epoch: 0,
+            fork_activation_times: &[],
         },
         settings: Arc::new(SyncingSettings {
             concurrency: 1,
@@ -735,17 +781,50 @@ async fn handle_reorg_calls(
             disable_checkpoints: true,
         }),
     };
-    let mut processor = SlotsProcessor::new(Box::new(context), Some(old_head));
+    let mut processor = SlotsProcessor::new(Box::new(context), Some(old_head))
+        .with_last_execution_block(last_execution_block);
 
     processor
-        .process_block_header(new_head, true)
+        .process_block_header(new_head, Direction::Forward)
         .await
         .unwrap();
 
-    let calls = calls.lock().unwrap().clone();
+    assert!(
+        asserter.read_q().is_empty(),
+        "the processor must ask for all the execution blocks"
+    );
 
-    calls
+    let calls = calls.lock().unwrap().clone();
+    let boundaries = processor.take_block_time_boundaries();
+
+    ReorgOutcome { calls, boundaries }
 }
+
+async fn handle_reorg_calls(
+    chain: Vec<(B256, BeaconBlock)>,
+    blobscan_blocks: Vec<(u32, u8)>,
+    execution_blocks: Vec<Value>,
+    old_head: BlockHeader,
+    new_head: BlockHeader,
+) -> Vec<(Vec<B256>, Vec<B256>)> {
+    handle_reorg(chain, blobscan_blocks, execution_blocks, old_head, new_head)
+        .await
+        .calls
+}
+
+/// An `eth_getBlockByHash` result with the fields that the boundaries need. Each byte stands for
+/// a 32-byte hash.
+fn execution_header(hash: u8, parent_hash: u8, number: u64, timestamp: u64) -> Value {
+    json!({
+        "hash": B256::repeat_byte(hash),
+        "parentHash": B256::repeat_byte(parent_hash),
+        "number": format!("{number:#x}"),
+        "timestamp": format!("{timestamp:#x}"),
+    })
+}
+
+// 2025-12-09T14:00:00Z.
+const HOUR: u64 = 1765288800;
 
 /// The old chain is A <- B <- C (old head), and B builds on the payload of A. Blobscan has the
 /// payloads of A (slot 10) and B (slot 11).
@@ -766,20 +845,83 @@ async fn a_reorg_that_empties_a_block_rewinds_its_payload() {
         bid_block(0xe1, 14, 0xd1, 0x1e, 0x1d),
     ];
 
-    let calls = handle_reorg_calls(
+    let outcome = handle_reorg(
         chain,
         vec![(10, 0x0a), (11, 0x0b)],
+        // The forwarded D1 makes C1 part of the chain, and C1 is the first block of the hour. The
+        // processor has no execution block yet, so it also asks for the parent of C1 (A). Then
+        // E1 makes D1 part of the chain.
+        vec![
+            execution_header(0x1c, 0x0a, 3, HOUR + 12),
+            execution_header(0x0a, 0x09, 1, HOUR - 12),
+            execution_header(0x1d, 0x1c, 4, HOUR + 24),
+        ],
         header(0xc0, 0xb0, 12),
         header(0xe1, 0xd1, 14),
     )
     .await;
 
+    // The boundary of the hour is sent again, with the block of the new chain.
     assert_eq!(
-        calls,
+        outcome.boundaries,
+        vec![BlockTimeBoundary {
+            boundary_time: HOUR,
+            block_number: 1,
+            block_hash: B256::repeat_byte(0x0a),
+            block_timestamp: HOUR - 12,
+        }]
+    );
+    assert_eq!(
+        outcome.calls,
         vec![(
             vec![B256::repeat_byte(0x0b)],
             vec![B256::repeat_byte(0x1c), B256::repeat_byte(0x1d)]
         )]
+    );
+}
+
+/// The same reorg, after the processor made the payload of B part of the chain. B is not on the
+/// new chain, so the forwarded C1 does not build on it. This is not an execution gap: the
+/// processor gets the parent of C1 from the execution client.
+#[tokio::test(start_paused = true)]
+async fn a_reorg_does_not_compare_the_new_blocks_with_the_old_chain() {
+    let chain = vec![
+        bid_block(0xa0, 10, 0x90, 0x0a, 0x09),
+        bid_block(0xb0, 11, 0xa0, 0x0b, 0x0a),
+        bid_block(0xc0, 12, 0xb0, 0x0c, 0x0b),
+        bid_block(0xc1, 12, 0xb0, 0x1c, 0x0a),
+        bid_block(0xd1, 13, 0xc1, 0x1d, 0x1c),
+        bid_block(0xe1, 14, 0xd1, 0x1e, 0x1d),
+    ];
+    let payload_of_b = ExecutionBlockHeader {
+        hash: B256::repeat_byte(0x0b),
+        parent_hash: B256::repeat_byte(0x0a),
+        number: 2,
+        timestamp: HOUR - 6,
+    };
+
+    let outcome = handle_reorg_after(
+        chain,
+        vec![(10, 0x0a), (11, 0x0b)],
+        vec![
+            execution_header(0x1c, 0x0a, 3, HOUR + 12),
+            execution_header(0x0a, 0x09, 1, HOUR - 12),
+            execution_header(0x1d, 0x1c, 4, HOUR + 24),
+        ],
+        header(0xc0, 0xb0, 12),
+        Some(payload_of_b),
+        header(0xe1, 0xd1, 14),
+    )
+    .await;
+
+    assert_eq!(
+        outcome.boundaries,
+        vec![BlockTimeBoundary {
+            boundary_time: HOUR,
+            block_number: 1,
+            block_hash: B256::repeat_byte(0x0a),
+            block_timestamp: HOUR - 12,
+        }]
     );
 }
 
@@ -797,6 +939,11 @@ async fn a_reorg_to_a_sibling_that_keeps_the_parent_full_does_nothing() {
     let calls = handle_reorg_calls(
         chain,
         vec![(10, 0x0a), (11, 0x0b)],
+        // C2 makes B part of the chain. The processor also asks for the parent of B.
+        vec![
+            execution_header(0x0b, 0x0a, 2, HOUR + 24),
+            execution_header(0x0a, 0x09, 1, HOUR + 12),
+        ],
         header(0xc0, 0xb0, 12),
         header(0xc2, 0xb0, 12),
     )
@@ -1180,4 +1327,603 @@ async fn missing_or_invalid_receipt_status_prevents_indexing() {
         assert!(h.processor.index_block(CHILD_ROOT).await.is_err());
         assert!(h.payloads.lock().unwrap().is_empty());
     }
+}
+
+/// A pre-Gloas block without blobs: `root`, `slot` and `parent` root, and the `hash`,
+/// `parent_hash`, number and timestamp of its payload. Each byte stands for a 32-byte value.
+fn payload_block(
+    root: u8,
+    slot: u32,
+    parent: u8,
+    hash: u8,
+    parent_hash: u8,
+    timestamp: u64,
+) -> (B256, BeaconBlock) {
+    (
+        B256::repeat_byte(root),
+        BeaconBlock {
+            blob_kzg_commitments: None,
+            execution_payload: Some(BlockExecutionPayload::InBody {
+                block_hash: B256::repeat_byte(hash),
+                block_number: hash as u32,
+                parent_hash: B256::repeat_byte(parent_hash),
+                timestamp,
+            }),
+            parent_root: B256::repeat_byte(parent),
+            slot,
+        },
+    )
+}
+
+struct BoundaryHarness {
+    processor: SlotsProcessor,
+    asserter: Asserter,
+}
+
+/// A processor for `chain`, whose blocks have no blobs (see `boundary_context`).
+fn boundary_harness(
+    chain: Vec<(B256, BeaconBlock)>,
+    execution_blocks: Vec<Value>,
+    fork_activation_times: &'static [u64],
+) -> BoundaryHarness {
+    let (context, _, asserter) = boundary_context(
+        chain,
+        execution_blocks,
+        fork_activation_times,
+        SyncingSettings {
+            concurrency: 1,
+            checkpoint_size: 1,
+            disable_checkpoints: true,
+        },
+    );
+
+    BoundaryHarness {
+        processor: SlotsProcessor::new(Box::new(context), None),
+        asserter,
+    }
+}
+
+/// A context for `chain`, whose blocks have no blobs. The beacon node finds the blocks by root
+/// and their headers by slot or root. The execution client answers `eth_getBlockByHash` and
+/// `eth_getBlockByNumber` with `execution_blocks`, in that order. Each call that sends boundaries
+/// is kept.
+#[allow(clippy::type_complexity)]
+fn boundary_context(
+    chain: Vec<(B256, BeaconBlock)>,
+    execution_blocks: Vec<Value>,
+    fork_activation_times: &'static [u64],
+    settings: SyncingSettings,
+) -> (
+    TestContext,
+    Arc<Mutex<Vec<Vec<BlockTimeBoundary>>>>,
+    Asserter,
+) {
+    let mut beacon = MockCommonBeaconClient::new();
+    let mut blobscan = MockCommonBlobscanClient::new();
+    let boundaries = Arc::new(Mutex::new(vec![]));
+    let sink = boundaries.clone();
+    let headers = chain
+        .iter()
+        .map(|(root, block)| BlockHeader {
+            root: *root,
+            parent_root: block.parent_root,
+            slot: block.slot,
+        })
+        .collect::<Vec<_>>();
+
+    expect_blocks(&mut beacon, chain);
+    beacon.expect_get_block_header().returning(move |block_id| {
+        let header = headers
+            .iter()
+            .find(|header| {
+                BlockId::Slot(header.slot) == block_id || BlockId::Hash(header.root) == block_id
+            })
+            .cloned();
+
+        ready(Ok(header))
+    });
+    blobscan
+        .expect_index_block_time_boundaries()
+        .returning(move |boundaries| {
+            sink.lock().unwrap().push(boundaries);
+
+            ready(Ok(()))
+        });
+    blobscan.expect_index().never();
+
+    let asserter = Asserter::new();
+
+    for block in &execution_blocks {
+        asserter.push_success(block);
+    }
+
+    let context = TestContext {
+        beacon: Arc::new(beacon),
+        blobscan: Arc::new(blobscan),
+        provider: Arc::new(ProviderBuilder::new().connect_mocked_client(asserter.clone())),
+        network: Network {
+            name: NetworkName::Devnet,
+            chain_id: 11155111,
+            dencun_fork_slot: 0,
+            epoch: 0,
+            fork_activation_times,
+        },
+        settings: Arc::new(settings),
+    };
+
+    (context, boundaries, asserter)
+}
+
+fn boundary(time: u64, hash: u8, timestamp: u64) -> BlockTimeBoundary {
+    BlockTimeBoundary {
+        boundary_time: time,
+        block_number: hash as u64,
+        block_hash: B256::repeat_byte(hash),
+        block_timestamp: timestamp,
+    }
+}
+
+/// Pre-Gloas blocks at slots 10, 11 and 13. Slot 12 is missed. The block at slot 13 is the first
+/// block of the hour, and the block at slot 11 is the last block before it.
+fn chain_across_an_hour() -> Vec<(B256, BeaconBlock)> {
+    vec![
+        payload_block(0xa0, 10, 0x90, 0x0a, 0x09, HOUR - 36),
+        payload_block(0xb0, 11, 0xa0, 0x0b, 0x0a, HOUR - 24),
+        payload_block(0xd0, 13, 0xb0, 0x0d, 0x0b, HOUR),
+    ]
+}
+
+/// Forward: the boundary is sent when the processor gets to the first block at or after the
+/// boundary time. Only the parent of the first block comes from the execution client.
+#[tokio::test(start_paused = true)]
+async fn forward_sends_the_last_block_before_the_hour() {
+    let mut h = boundary_harness(
+        chain_across_an_hour(),
+        vec![execution_header(0x09, 0x08, 9, HOUR - 48)],
+        &[],
+    );
+
+    h.processor.process_slots(10, 14).await.unwrap();
+
+    assert!(h.asserter.read_q().is_empty());
+    assert_eq!(
+        h.processor.take_block_time_boundaries(),
+        vec![boundary(HOUR, 0x0b, HOUR - 24)]
+    );
+}
+
+/// The first block of a range is after the boundary time, so its parent from the execution
+/// client is the boundary. Thus a boundary between two ranges is not lost.
+#[tokio::test(start_paused = true)]
+async fn forward_gets_the_boundary_before_the_first_block_of_the_range() {
+    let mut h = boundary_harness(
+        chain_across_an_hour(),
+        vec![execution_header(0x0b, 0x0a, 0x0b, HOUR - 24)],
+        &[],
+    );
+
+    h.processor.process_slots(13, 14).await.unwrap();
+
+    assert_eq!(
+        h.processor.take_block_time_boundaries(),
+        vec![boundary(HOUR, 0x0b, HOUR - 24)]
+    );
+}
+
+/// Back: the processor finds the boundaries between the blocks of its range only. It gets no
+/// block from the execution client: the synchronizer finds the boundaries at the ends of the
+/// range, here the fork activation time before the block at slot 10.
+#[tokio::test(start_paused = true)]
+async fn back_finds_only_the_boundaries_between_the_blocks_of_the_range() {
+    static FORKS: [u64; 1] = [HOUR - 40];
+
+    let mut h = boundary_harness(chain_across_an_hour(), vec![], &FORKS);
+
+    h.processor.process_slots(14, 10).await.unwrap();
+
+    assert_eq!(
+        h.processor.take_block_time_boundaries(),
+        vec![boundary(HOUR, 0x0b, HOUR - 24)]
+    );
+}
+
+/// Back: the beacon node gives no header for slot 12, but slot 12 has a block (0x0c). Thus the
+/// block at slot 11 is not the parent of the block at slot 13. The slot fails, so that the
+/// indexer does not continue without the block and its blobs.
+#[tokio::test(start_paused = true)]
+async fn back_fails_when_the_beacon_node_skips_a_block() {
+    let chain = vec![
+        payload_block(0xa0, 10, 0x90, 0x0a, 0x09, HOUR - 36),
+        payload_block(0xb0, 11, 0xa0, 0x0b, 0x0a, HOUR - 24),
+        payload_block(0xd0, 13, 0xc0, 0x0d, 0x0c, HOUR),
+    ];
+    let mut h = boundary_harness(chain, vec![], &[]);
+
+    let error = h.processor.process_slots(14, 10).await.unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            SlotsProcessorError::FailedSlotsProcessing {
+                failed_slot: 11,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let message = crate::utils::error::format_error_chain(&error);
+    assert!(message.contains("Execution gap"), "{message}");
+    assert!(h.processor.take_block_time_boundaries().is_empty());
+}
+
+/// Forward: the beacon node gave no header for slot 12, but slot 12 has a block. The block at
+/// slot 13 does not build on the last processed block, so the processor handles it as a reorg:
+/// it forwards the skipped block from the beacon node, and the boundaries are complete.
+/// Blobscan has the block at slot 10, the common ancestor.
+#[tokio::test(start_paused = true)]
+async fn forward_indexes_a_block_that_the_beacon_node_skipped() {
+    let chain = vec![
+        payload_block(0xa0, 10, 0x90, 0x0a, 0x09, HOUR - 36),
+        payload_block(0xb0, 11, 0xa0, 0x0b, 0x0a, HOUR - 24),
+        payload_block(0xc0, 12, 0xb0, 0x0c, 0x0b, HOUR - 12),
+        payload_block(0xd0, 13, 0xc0, 0x0d, 0x0c, HOUR),
+    ];
+    let last_execution_block = ExecutionBlockHeader {
+        hash: B256::repeat_byte(0x0b),
+        parent_hash: B256::repeat_byte(0x0a),
+        number: 0x0b,
+        timestamp: HOUR - 24,
+    };
+
+    let outcome = handle_reorg_after(
+        chain,
+        vec![(10, 0x0a)],
+        vec![execution_header(0x0a, 0x09, 0x0a, HOUR - 36)],
+        header(0xb0, 0xa0, 11),
+        Some(last_execution_block),
+        header(0xd0, 0xc0, 13),
+    )
+    .await;
+
+    assert_eq!(
+        outcome.calls,
+        vec![(
+            vec![],
+            vec![
+                B256::repeat_byte(0x0b),
+                B256::repeat_byte(0x0c),
+                B256::repeat_byte(0x0d)
+            ]
+        )]
+    );
+    assert_eq!(outcome.boundaries, vec![boundary(HOUR, 0x0c, HOUR - 12)]);
+}
+
+/// Forward, with no reorg detection: the first block of a range does not build on the execution
+/// block that the caller gave. The slot fails. The processor does not get the missing parent
+/// from the execution client and continue without the block and its blobs.
+#[tokio::test(start_paused = true)]
+async fn forward_fails_when_a_block_does_not_build_on_the_last_execution_block() {
+    let chain = vec![payload_block(0xd0, 13, 0xc0, 0x0d, 0x0c, HOUR)];
+    let last_execution_block = ExecutionBlockHeader {
+        hash: B256::repeat_byte(0x0b),
+        parent_hash: B256::repeat_byte(0x0a),
+        number: 0x0b,
+        timestamp: HOUR - 24,
+    };
+    let mut h = boundary_harness(chain, vec![], &[]);
+
+    h.processor = h
+        .processor
+        .with_last_execution_block(Some(last_execution_block));
+
+    let error = h.processor.process_slots(13, 14).await.unwrap_err();
+
+    let message = crate::utils::error::format_error_chain(&error);
+    assert!(message.contains("Execution gap"), "{message}");
+    assert!(message.contains("Missing execution blocks: 1"), "{message}");
+}
+
+/// The genesis block has no parent, so there is no block before its time.
+#[tokio::test(start_paused = true)]
+async fn the_genesis_block_has_no_boundary() {
+    let mut h = boundary_harness(
+        vec![payload_block(0xa0, 0, 0x00, 0x0a, 0x00, HOUR)],
+        vec![],
+        &[],
+    );
+
+    h.processor.process_slots(0, 1).await.unwrap();
+
+    assert!(h.processor.take_block_time_boundaries().is_empty());
+}
+
+/// Gloas: the child makes the payload of its full parent part of the chain. The bid has no
+/// number and no timestamp, so they come from the execution client.
+#[tokio::test(start_paused = true)]
+async fn gloas_gets_the_number_and_timestamp_from_the_execution_client() {
+    let chain = vec![
+        bid_block(0xa0, 10, 0x90, 0x0a, 0x09),
+        bid_block(0xb0, 11, 0xa0, 0x0b, 0x0a),
+    ];
+    let mut h = boundary_harness(
+        chain,
+        vec![
+            execution_header(0x0a, 0x09, 0x0a, HOUR + 12),
+            execution_header(0x09, 0x08, 0x09, HOUR - 12),
+        ],
+        &[],
+    );
+
+    h.processor.process_slots(11, 12).await.unwrap();
+
+    assert!(h.asserter.read_q().is_empty());
+    assert_eq!(
+        h.processor.take_block_time_boundaries(),
+        vec![boundary(HOUR, 0x09, HOUR - 12)]
+    );
+}
+
+/// Pre-Gloas blocks at slots 48 to 51. The full hour is between the blocks at slots 49 and 50,
+/// and the fork time `HOUR + 6` is between the blocks at slots 50 and 51.
+fn chain_across_two_ranges(parent_hash_at_slot_50: u8) -> Vec<(B256, BeaconBlock)> {
+    vec![
+        payload_block(0xa0, 48, 0x90, 0x30, 0x2f, HOUR - 24),
+        payload_block(0xb0, 49, 0xa0, 0x31, 0x30, HOUR - 12),
+        payload_block(0xc0, 50, 0xb0, 0x32, parent_hash_at_slot_50, HOUR),
+        payload_block(0xd0, 51, 0xc0, 0x33, 0x32, HOUR + 12),
+    ]
+}
+
+static FORK_IN_SECOND_RANGE: [u64; 1] = [HOUR + 6];
+
+/// Two ranges of 50 slots in one chunk, processed at the same time.
+fn two_ranges_context(
+    chain: Vec<(B256, BeaconBlock)>,
+    execution_blocks: Vec<Value>,
+) -> (
+    TestContext,
+    Arc<Mutex<Vec<Vec<BlockTimeBoundary>>>>,
+    Asserter,
+) {
+    boundary_context(
+        chain,
+        execution_blocks,
+        &FORK_IN_SECOND_RANGE,
+        SyncingSettings {
+            concurrency: 2,
+            checkpoint_size: 100,
+            disable_checkpoints: true,
+        },
+    )
+}
+
+/// Forward, two ranges: the boundary between them comes from the last block of the first range
+/// and the first block of the second range. The second range does not get the parent of its
+/// first block from the execution client. All the boundaries of the chunk are sent in one call,
+/// after the two ranges are complete.
+#[tokio::test(start_paused = true)]
+async fn forward_ranges_send_their_boundaries_after_the_chunk() {
+    let (context, boundaries, asserter) = two_ranges_context(
+        chain_across_two_ranges(0x31),
+        vec![execution_header(0x2f, 0x2e, 0x2f, HOUR - 36)],
+    );
+    let mut synchronizer = SynchronizerBuilder::new().build(Box::new(context));
+
+    synchronizer.sync_slots(0, 100).await.unwrap();
+
+    assert!(asserter.read_q().is_empty());
+    assert_eq!(
+        *boundaries.lock().unwrap(),
+        vec![vec![
+            boundary(HOUR, 0x31, HOUR - 12),
+            boundary(HOUR + 6, 0x32, HOUR),
+        ]]
+    );
+}
+
+/// Back, two ranges: the same boundaries. No range gets a block from outside the chunk. The
+/// synchronizer asks the execution client for the block after the newest block of the first
+/// chunk, here there is none.
+#[tokio::test(start_paused = true)]
+async fn backward_ranges_send_their_boundaries_after_the_chunk() {
+    let (context, boundaries, asserter) =
+        two_ranges_context(chain_across_two_ranges(0x31), vec![Value::Null]);
+    let mut synchronizer = SynchronizerBuilder::new().build(Box::new(context));
+
+    synchronizer.sync_slots(100, 0).await.unwrap();
+
+    assert!(asserter.read_q().is_empty());
+    assert_eq!(
+        *boundaries.lock().unwrap(),
+        vec![vec![
+            boundary(HOUR, 0x31, HOUR - 12),
+            boundary(HOUR + 6, 0x32, HOUR),
+        ]]
+    );
+}
+
+/// The block at slot 50 builds on block 0x29, not on the last block of the first range: an
+/// execution block between the two ranges is missing. The chunk fails, and no boundary is sent.
+#[tokio::test(start_paused = true)]
+async fn a_missing_block_between_two_ranges_fails_the_chunk() {
+    let (context, boundaries, _) = two_ranges_context(
+        chain_across_two_ranges(0x29),
+        vec![execution_header(0x2f, 0x2e, 0x2f, HOUR - 36)],
+    );
+    let mut synchronizer = SynchronizerBuilder::new().build(Box::new(context));
+
+    let error = synchronizer.sync_slots(0, 100).await.unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            SynchronizerError::FailedBlockTimeBoundariesIndexing { .. }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("Execution gap"), "{error}");
+    assert!(boundaries.lock().unwrap().is_empty());
+}
+
+/// Live mode: each head gets a new processor. The synchronizer gives it the execution block of
+/// the previous head, so only the first head gets its parent from the execution client. Each
+/// head sends its boundaries at once.
+#[tokio::test(start_paused = true)]
+async fn live_heads_reuse_the_execution_block_of_the_previous_head() {
+    let (context, boundaries, asserter) = boundary_context(
+        chain_across_an_hour(),
+        vec![execution_header(0x0a, 0x09, 0x0a, HOUR - 36)],
+        &[],
+        SyncingSettings {
+            concurrency: 1,
+            checkpoint_size: 1,
+            disable_checkpoints: true,
+        },
+    );
+    let mut synchronizer = SynchronizerBuilder::new().build(Box::new(context));
+
+    synchronizer
+        .sync_block(BlockId::Hash(B256::repeat_byte(0xb0)))
+        .await
+        .unwrap();
+    assert!(boundaries.lock().unwrap().is_empty());
+
+    synchronizer
+        .sync_block(BlockId::Hash(B256::repeat_byte(0xd0)))
+        .await
+        .unwrap();
+
+    assert!(asserter.read_q().is_empty());
+    assert_eq!(
+        *boundaries.lock().unwrap(),
+        vec![vec![boundary(HOUR, 0x0b, HOUR - 24)]]
+    );
+}
+
+fn one_range_per_chunk(slots_per_chunk: u32) -> SyncingSettings {
+    SyncingSettings {
+        concurrency: 1,
+        checkpoint_size: slots_per_chunk,
+        disable_checkpoints: true,
+    }
+}
+
+/// Back, two chunks: slots 13 and 12, then slots 11 and 10. The boundary of the hour is between
+/// the block at slot 11 (second chunk) and the block at slot 13 (first chunk). It is the end of
+/// an hour whose slots are in the second chunk, so it is sent only after the second chunk.
+#[tokio::test(start_paused = true)]
+async fn back_sends_the_boundary_between_two_chunks_after_the_older_chunk() {
+    let (context, boundaries, asserter) = boundary_context(
+        chain_across_an_hour(),
+        // No execution block after the newest block of the first chunk.
+        vec![Value::Null],
+        &[],
+        one_range_per_chunk(2),
+    );
+    let mut synchronizer = SynchronizerBuilder::new().build(Box::new(context));
+
+    synchronizer.sync_slots(14, 10).await.unwrap();
+
+    assert!(asserter.read_q().is_empty());
+    assert_eq!(
+        *boundaries.lock().unwrap(),
+        vec![vec![boundary(HOUR, 0x0b, HOUR - 24)]]
+    );
+}
+
+/// Back: the slots after the first chunk were indexed before this sync. The block after the
+/// newest block of the chunk comes from the execution client, and the boundary between the two
+/// blocks is sent with the chunk.
+#[tokio::test(start_paused = true)]
+async fn back_gets_the_block_after_the_first_chunk_from_the_execution_client() {
+    let (context, boundaries, asserter) = boundary_context(
+        chain_across_an_hour(),
+        vec![execution_header(0x0d, 0x0b, 0x0d, HOUR)],
+        &[],
+        one_range_per_chunk(2),
+    );
+    let mut synchronizer = SynchronizerBuilder::new().build(Box::new(context));
+
+    synchronizer.sync_slots(12, 10).await.unwrap();
+
+    assert!(asserter.read_q().is_empty());
+    assert_eq!(
+        *boundaries.lock().unwrap(),
+        vec![vec![boundary(HOUR, 0x0b, HOUR - 24)]]
+    );
+}
+
+/// Back, two chunks: slot 12 has a block (0x0c), but the beacon node gives no header for it.
+/// The block at slot 11 is not the parent of the oldest block of the first chunk, so the second
+/// chunk fails, and no boundary is sent.
+#[tokio::test(start_paused = true)]
+async fn back_fails_when_a_block_is_missing_between_two_chunks() {
+    let chain = vec![
+        payload_block(0xa0, 10, 0x90, 0x0a, 0x09, HOUR - 36),
+        payload_block(0xb0, 11, 0xa0, 0x0b, 0x0a, HOUR - 24),
+        payload_block(0xd0, 13, 0xc0, 0x0d, 0x0c, HOUR),
+    ];
+    let (context, boundaries, _) =
+        boundary_context(chain, vec![Value::Null], &[], one_range_per_chunk(2));
+    let mut synchronizer = SynchronizerBuilder::new().build(Box::new(context));
+
+    let error = synchronizer.sync_slots(14, 10).await.unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            SynchronizerError::FailedBlockTimeBoundariesIndexing {
+                initial_slot: 12,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("Execution gap"), "{error}");
+    assert!(boundaries.lock().unwrap().is_empty());
+}
+
+/// Live mode during a catch-up: the synchronizer holds the boundaries of the heads. The first
+/// head after the hold ends sends them with its own, in one call.
+#[tokio::test(start_paused = true)]
+async fn live_heads_hold_their_boundaries_until_the_hold_ends() {
+    static FORK_AFTER_THE_HOUR: [u64; 1] = [HOUR + 6];
+
+    let mut chain = chain_across_an_hour();
+
+    chain.push(payload_block(0xe0, 14, 0xd0, 0x0e, 0x0d, HOUR + 12));
+
+    let (context, boundaries, _) = boundary_context(
+        chain,
+        vec![execution_header(0x0a, 0x09, 0x0a, HOUR - 36)],
+        &FORK_AFTER_THE_HOUR,
+        one_range_per_chunk(1),
+    );
+    let mut synchronizer = SynchronizerBuilder::new().build(Box::new(context));
+
+    synchronizer.set_hold_block_time_boundaries(true);
+
+    for root in [0xb0, 0xd0] {
+        synchronizer
+            .sync_block(BlockId::Hash(B256::repeat_byte(root)))
+            .await
+            .unwrap();
+    }
+
+    assert!(boundaries.lock().unwrap().is_empty());
+
+    synchronizer.set_hold_block_time_boundaries(false);
+    synchronizer
+        .sync_block(BlockId::Hash(B256::repeat_byte(0xe0)))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *boundaries.lock().unwrap(),
+        vec![vec![
+            boundary(HOUR, 0x0b, HOUR - 24),
+            boundary(HOUR + 6, 0x0d, HOUR),
+        ]]
+    );
 }

@@ -120,6 +120,22 @@ pub struct IndexRequestBody {
     pub blobs: Vec<Blob>,
 }
 
+/// The last execution block before a boundary time. A boundary time is a full UTC hour or a
+/// fork activation time. All the times are Unix times in seconds.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockTimeBoundary {
+    pub boundary_time: u64,
+    pub block_number: BlockNumber,
+    pub block_hash: B256,
+    pub block_timestamp: BlockTimestamp,
+}
+
+#[derive(Serialize, Debug)]
+pub struct IndexBlockTimeBoundariesRequestBody {
+    pub boundaries: Vec<BlockTimeBoundary>,
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct HandleReorgRequestBody {

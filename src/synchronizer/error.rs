@@ -22,6 +22,15 @@ pub enum SynchronizerError {
         slot: u32,
         error: crate::clients::common::ClientError,
     },
+    // `#[source]`, so that `format_error_chain` gets to the cause (see
+    // `SlotsProcessorError`).
+    #[error("Failed to index the block time boundaries of slots {initial_slot} to {final_slot}: {error}")]
+    FailedBlockTimeBoundariesIndexing {
+        initial_slot: u32,
+        final_slot: u32,
+        #[source]
+        error: anyhow::Error,
+    },
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }

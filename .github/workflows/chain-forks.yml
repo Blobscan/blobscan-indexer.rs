@@ -1,0 +1,33 @@
+name: Chain forks
+
+# Makes sure that the fork activation times in src/network.rs are the same as the fork list of
+# Blobscan. Blobscan refuses a block time boundary at a fork time that it does not know, and the
+# indexer then stops. The job runs each day too, because a change in Blobscan alone can make the
+# two lists different.
+
+on:
+  pull_request:
+    branches:
+      - master
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # The test builds the URL of chain_forks.json from this ref.
+  BLOBSCAN_REF: ${{ vars.BLOBSCAN_REF || 'master' }}
+
+jobs:
+  check-chain-forks:
+    name: Compare the fork activation times with Blobscan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Compare the fork lists
+        run: cargo test --verbose network::tests::fork_activation_times_match_blobscan -- --ignored --exact
