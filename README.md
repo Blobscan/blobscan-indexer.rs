@@ -103,23 +103,35 @@ a gap between two blocks has more than one boundary time, each one gets the same
 block.
 
 Blobscan uses an hour only when it has the boundaries at its start and at its
-end. Thus the indexer sends a boundary only after it indexed all the slots
-before it:
+end. Thus the indexer sends a boundary only after it indexed all the slots of
+the hour before it:
 
 - When it syncs, it processes the ranges of a chunk at the same time, and an
   hour can be in more than one range. It sends all the boundaries of the chunk
   in one call, after all the ranges are complete. The boundaries between two
   ranges come from the last block of one range and the first block of the next.
-  If the first block is not the child of the last block, a block is missing,
-  and the chunk fails.
+- Forward sync continues each chunk from the last execution block of the chunk
+  before. Only the first block of a sync gets its parent from the execution
+  client.
+- Reverse sync sends the boundaries between a chunk and the older chunk next to
+  it with the older chunk, after its slots are indexed. For the first chunk, the
+  block after its newest block comes from the execution client, because those
+  slots were indexed before.
 - In live mode, it sends the boundaries of each head at once. It keeps the
   execution block of the previous head, so it does not get it again from the
-  execution client.
+  execution client. While a catch-up task indexes the slots before the first
+  head, live mode keeps its boundaries and sends them after catch-up is
+  complete.
 
-The first block of a sync gets its parent from the execution client. From Gloas
-on, the number and the timestamp of a payload also come from the execution
-client. After a reorg, the indexer sends the boundaries of the new blocks again,
-and Blobscan replaces the old ones.
+If a block is not the child of the block next to it, an execution block is
+missing: the beacon node gave no header for a slot that has a block. The indexer
+then stops with an "Execution gap" error, and it does not continue without the
+block and its blobs. In live mode and in forward sync, the reorg handling first
+gets the skipped blocks from the beacon node.
+
+From Gloas on, the number and the timestamp of a payload come from the
+execution client. After a reorg, the indexer sends the boundaries of the new
+blocks again, and Blobscan replaces the old ones.
 
 Blobscan refuses a boundary time that is not a full hour or a fork activation
 time that it knows. The fork activation times of each network are in

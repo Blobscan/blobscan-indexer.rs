@@ -15,7 +15,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  CHAIN_FORKS_URL: https://raw.githubusercontent.com/Blobscan/blobscan/${{ vars.BLOBSCAN_REF || 'master' }}/apps/dagster/src/analytics/defs/chain_forks.json
+  # The test builds the URL of chain_forks.json from this ref.
+  BLOBSCAN_REF: ${{ vars.BLOBSCAN_REF || 'master' }}
 
 jobs:
   check-chain-forks:

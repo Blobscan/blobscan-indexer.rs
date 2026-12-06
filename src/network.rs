@@ -1,5 +1,6 @@
 use std::{fmt, str::FromStr};
 
+use alloy::primitives::BlockTimestamp;
 use anyhow::anyhow;
 
 #[derive(Debug, Clone, Copy)]
@@ -29,15 +30,18 @@ pub struct Network {
     /// block time boundary (see `slots_processor::block_time_boundaries`). Blobscan refuses a
     /// boundary at a time that is not a full hour or a fork activation time of its chain. Thus
     /// this list must have only the forks that Blobscan knows for the chain (`@blobscan/chains`).
-    pub fork_activation_times: &'static [u64],
+    pub fork_activation_times: &'static [BlockTimestamp],
 }
 
 // The activation times of the forks that change the blob parameters: Dencun, Pectra, BPO1 and
 // BPO2. They are the same as the `activationDate` values of `@blobscan/chains`.
-const MAINNET_FORK_ACTIVATION_TIMES: [u64; 4] = [1710338135, 1746612311, 1765290071, 1767747671];
-const SEPOLIA_FORK_ACTIVATION_TIMES: [u64; 4] = [1706655072, 1741159776, 1761017184, 1761607008];
-const HOODI_FORK_ACTIVATION_TIMES: [u64; 4] = [1742213400, 1742999832, 1762365720, 1762955544];
-const GNOSIS_FORK_ACTIVATION_TIMES: [u64; 2] = [1710181820, 1746021820];
+const MAINNET_FORK_ACTIVATION_TIMES: [BlockTimestamp; 4] =
+    [1710338135, 1746612311, 1765290071, 1767747671];
+const SEPOLIA_FORK_ACTIVATION_TIMES: [BlockTimestamp; 4] =
+    [1706655072, 1741159776, 1761017184, 1761607008];
+const HOODI_FORK_ACTIVATION_TIMES: [BlockTimestamp; 4] =
+    [1742213400, 1742999832, 1762365720, 1762955544];
+const GNOSIS_FORK_ACTIVATION_TIMES: [BlockTimestamp; 2] = [1710181820, 1746021820];
 
 impl Network {
     /// Construct a `Network` from a known network with baked-in params.
@@ -168,9 +172,16 @@ mod tests {
 
     use super::{EVMNetworkName, Network};
 
-    /// The fork list of Blobscan (`chain_forks.json`, made from `@blobscan/chains`). Set
-    /// `CHAIN_FORKS_URL` to use a different copy.
-    const DEFAULT_CHAIN_FORKS_URL: &str = "https://raw.githubusercontent.com/Blobscan/blobscan/master/apps/dagster/src/analytics/defs/chain_forks.json";
+    /// The URL of the fork list of Blobscan (`chain_forks.json`, made from `@blobscan/chains`)
+    /// at the Blobscan git ref `BLOBSCAN_REF`. The default ref is `master`.
+    fn chain_forks_url() -> String {
+        let blobscan_ref = std::env::var("BLOBSCAN_REF")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "master".to_string());
+
+        format!("https://raw.githubusercontent.com/Blobscan/blobscan/{blobscan_ref}/apps/dagster/src/analytics/defs/chain_forks.json")
+    }
 
     /// All the preset networks. When you add a network, add it here too.
     const PRESET_NETWORKS: [EVMNetworkName; 7] = [
@@ -200,8 +211,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "downloads chain_forks.json from the Blobscan repository"]
     async fn fork_activation_times_match_blobscan() {
-        let url = std::env::var("CHAIN_FORKS_URL")
-            .unwrap_or_else(|_| DEFAULT_CHAIN_FORKS_URL.to_string());
+        let url = chain_forks_url();
         let chain_forks = reqwest::get(&url)
             .await
             .and_then(|response| response.error_for_status())

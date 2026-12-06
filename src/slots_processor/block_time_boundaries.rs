@@ -11,47 +11,19 @@
 //! child. If a gap between the two blocks has more than one boundary time, all of them get the
 //! parent.
 
-use alloy::primitives::{B256, U64};
-use serde::Deserialize;
+use alloy::primitives::BlockTimestamp;
 
-use crate::clients::blobscan::types::BlockTimeBoundary;
+use crate::clients::{blobscan::types::BlockTimeBoundary, execution::ExecutionBlockHeader};
 
 const SECONDS_PER_HOUR: u64 = 3600;
 
-/// An execution block of the chain: what the indexer needs to find the boundaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExecutionBlockRef {
-    pub hash: B256,
-    pub parent_hash: B256,
-    pub number: u64,
-    /// Unix time in seconds.
-    pub timestamp: u64,
-}
-
-/// The fields of an `eth_getBlockByHash` response that the indexer reads.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExecutionBlockHeaderResponse {
-    pub hash: B256,
-    pub parent_hash: B256,
-    pub number: U64,
-    pub timestamp: U64,
-}
-
-impl From<ExecutionBlockHeaderResponse> for ExecutionBlockRef {
-    fn from(header: ExecutionBlockHeaderResponse) -> Self {
-        Self {
-            hash: header.hash,
-            parent_hash: header.parent_hash,
-            number: header.number.to(),
-            timestamp: header.timestamp.to(),
-        }
-    }
-}
-
 /// Returns the boundary times after `from` and at or before `to`, in order. A fork activation
 /// time at a full hour occurs one time.
-pub fn boundary_times(from: u64, to: u64, fork_activation_times: &[u64]) -> Vec<u64> {
+pub fn boundary_times(
+    from: BlockTimestamp,
+    to: BlockTimestamp,
+    fork_activation_times: &[BlockTimestamp],
+) -> Vec<BlockTimestamp> {
     let first_full_hour = (from / SECONDS_PER_HOUR + 1) * SECONDS_PER_HOUR;
 
     let mut times = (first_full_hour..=to)
@@ -72,27 +44,64 @@ pub fn boundary_times(from: u64, to: u64, fork_activation_times: &[u64]) -> Vec<
 
 /// Returns the boundaries between `parent` and its `child`: for each boundary time after the
 /// parent and at or before the child, the parent is the last block before that time.
+///
+/// Returns an error if `parent` is not the parent of `child` (see `execution_gap`).
 pub fn boundaries_between(
-    parent: &ExecutionBlockRef,
-    child: &ExecutionBlockRef,
-    fork_activation_times: &[u64],
-) -> Vec<BlockTimeBoundary> {
-    boundary_times(parent.timestamp, child.timestamp, fork_activation_times)
-        .into_iter()
-        .map(|boundary_time| BlockTimeBoundary {
-            boundary_time,
-            block_number: parent.number,
-            block_hash: parent.hash,
-            block_timestamp: parent.timestamp,
-        })
-        .collect()
+    parent: &ExecutionBlockHeader,
+    child: &ExecutionBlockHeader,
+    fork_activation_times: &[BlockTimestamp],
+) -> anyhow::Result<Vec<BlockTimeBoundary>> {
+    if child.parent_hash != parent.hash {
+        return Err(execution_gap(parent, child));
+    }
+
+    Ok(
+        boundary_times(parent.timestamp, child.timestamp, fork_activation_times)
+            .into_iter()
+            .map(|boundary_time| BlockTimeBoundary {
+                boundary_time,
+                block_number: parent.number,
+                block_hash: parent.hash,
+                block_timestamp: parent.timestamp,
+            })
+            .collect(),
+    )
 }
 
-/// The first and the last execution blocks of a range of slots, in the order of the chain.
+/// The error when `child` does not build on `expected_parent`, the block that the indexer
+/// processed next to it. The beacon node gave no header for a slot that has a block, so the
+/// indexer skipped that block. The skipped blocks and their blobs are not indexed, and the
+/// boundaries between the two blocks are not known. The indexer stops: it does not continue with
+/// missing data.
+pub fn execution_gap(
+    expected_parent: &ExecutionBlockHeader,
+    child: &ExecutionBlockHeader,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Execution gap: block {} ('{}') is not the parent of block {} ('{}'). Missing execution blocks: {}. The beacon node gave no header for a slot that has a block. Make sure that the beacon node has all the blocks of this range",
+        expected_parent.number,
+        expected_parent.hash,
+        child.number,
+        child.hash,
+        child.number.saturating_sub(expected_parent.number + 1),
+    )
+}
+
+/// The oldest and the newest execution blocks of a range of slots, in the order of the chain.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RangeEnds {
-    pub oldest: Option<ExecutionBlockRef>,
-    pub newest: Option<ExecutionBlockRef>,
+    pub oldest: Option<ExecutionBlockHeader>,
+    pub newest: Option<ExecutionBlockHeader>,
+}
+
+impl RangeEnds {
+    /// A range of one block. It stands for a block next to the processed ranges.
+    pub fn single(block: ExecutionBlockHeader) -> Self {
+        Self {
+            oldest: Some(block),
+            newest: Some(block),
+        }
+    }
 }
 
 /// Returns the boundaries between ranges of slots next to each other: between the newest block
@@ -103,25 +112,14 @@ pub struct RangeEnds {
 /// next range: an execution block between the two ranges is missing.
 pub fn boundaries_between_ranges(
     ranges: &[RangeEnds],
-    fork_activation_times: &[u64],
+    fork_activation_times: &[BlockTimestamp],
 ) -> anyhow::Result<Vec<BlockTimeBoundary>> {
     let mut boundaries = vec![];
-    let mut previous_newest: Option<ExecutionBlockRef> = None;
+    let mut previous_newest: Option<ExecutionBlockHeader> = None;
 
     for range in ranges {
         if let (Some(parent), Some(child)) = (previous_newest, range.oldest) {
-            if child.parent_hash != parent.hash {
-                anyhow::bail!(
-                    "Execution gap between two ranges: block {} ('{}') is not the parent of block {} ('{}'). Missing execution blocks: {}. The beacon node gave no header for a slot that has a block",
-                    parent.number,
-                    parent.hash,
-                    child.number,
-                    child.hash,
-                    child.number.saturating_sub(parent.number + 1),
-                );
-            }
-
-            boundaries.extend(boundaries_between(&parent, &child, fork_activation_times));
+            boundaries.extend(boundaries_between(&parent, &child, fork_activation_times)?);
         }
 
         if range.newest.is_some() {
@@ -134,14 +132,16 @@ pub fn boundaries_between_ranges(
 
 #[cfg(test)]
 mod tests {
+    use alloy::primitives::B256;
+
     use super::*;
 
     // 2025-12-09T14:00:00Z, and the BPO1 activation time on mainnet (14:21:11).
     const HOUR: u64 = 1765288800;
     const FORK: u64 = 1765290071;
 
-    fn block(number: u64, timestamp: u64) -> ExecutionBlockRef {
-        ExecutionBlockRef {
+    fn block(number: u64, timestamp: u64) -> ExecutionBlockHeader {
+        ExecutionBlockHeader {
             hash: B256::repeat_byte(number as u8),
             parent_hash: B256::repeat_byte(number as u8 - 1),
             number,
@@ -197,7 +197,7 @@ mod tests {
         let child = block(11, FORK + 1);
 
         assert_eq!(
-            boundaries_between(&parent, &child, &[FORK]),
+            boundaries_between(&parent, &child, &[FORK]).unwrap(),
             vec![
                 BlockTimeBoundary {
                     boundary_time: HOUR,
@@ -235,7 +235,21 @@ mod tests {
         );
     }
 
-    fn range(oldest: Option<ExecutionBlockRef>, newest: Option<ExecutionBlockRef>) -> RangeEnds {
+    /// Block 11 is missing between the two blocks.
+    #[test]
+    fn a_child_that_does_not_build_on_the_parent_is_an_execution_gap() {
+        let error = boundaries_between(&block(10, HOUR - 12), &block(12, HOUR), &[]).unwrap_err();
+
+        assert!(
+            error.to_string().contains("Missing execution blocks: 1"),
+            "{error}"
+        );
+    }
+
+    fn range(
+        oldest: Option<ExecutionBlockHeader>,
+        newest: Option<ExecutionBlockHeader>,
+    ) -> RangeEnds {
         RangeEnds { oldest, newest }
     }
 
@@ -251,7 +265,7 @@ mod tests {
 
         assert_eq!(
             boundaries_between_ranges(&ranges, &[]).unwrap(),
-            boundaries_between(&block(4, HOUR - 12), &block(5, HOUR), &[])
+            boundaries_between(&block(4, HOUR - 12), &block(5, HOUR), &[]).unwrap()
         );
     }
 
@@ -267,7 +281,7 @@ mod tests {
 
         assert_eq!(
             boundaries_between_ranges(&ranges, &[]).unwrap(),
-            boundaries_between(&block(2, HOUR - 12), &block(3, HOUR), &[])
+            boundaries_between(&block(2, HOUR - 12), &block(3, HOUR), &[]).unwrap()
         );
     }
 

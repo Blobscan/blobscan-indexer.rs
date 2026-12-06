@@ -31,12 +31,13 @@ use crate::{
             Transaction as BlobscanTransaction,
         },
         common::ClientError,
+        execution::{get_block_header_by_hash, ExecutionBlockHeader},
     },
     context::CommonContext,
 };
 
 use self::{
-    block_time_boundaries::{boundaries_between, ExecutionBlockHeaderResponse, ExecutionBlockRef},
+    block_time_boundaries::{boundaries_between, RangeEnds},
     error::{SlotProcessingError, SlotsProcessorError},
 };
 
@@ -69,6 +70,42 @@ static RAW_BLOBS_FIRST: AtomicBool = AtomicBool::new(true);
 /// is the parent of the previous block. Three blocks are the minimum for the two directions.
 const RECENT_BLOCKS_CAPACITY: usize = 4;
 
+/// The order in which a processor goes through the slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// From old slots to new slots. Only in this direction does the processor detect reorgs.
+    Forward,
+    /// From new slots to old slots, through the finalized history.
+    Back,
+}
+
+impl Direction {
+    /// The direction of the slots from `initial_slot` to `final_slot`.
+    pub fn of(initial_slot: u32, final_slot: u32) -> Self {
+        if final_slot < initial_slot {
+            Direction::Back
+        } else {
+            Direction::Forward
+        }
+    }
+
+    /// Returns the slot `count` slots after `slot`, in this direction.
+    pub fn advance(self, slot: u32, count: u32) -> u32 {
+        match self {
+            Direction::Forward => slot + count,
+            Direction::Back => slot - count,
+        }
+    }
+
+    /// Returns the last slot of a range that stops before `final_slot`.
+    pub fn last_slot_before(self, final_slot: u32) -> u32 {
+        match self {
+            Direction::Forward => final_slot - 1,
+            Direction::Back => final_slot + 1,
+        }
+    }
+}
+
 pub struct BlockData {
     pub root: B256,
     pub parent_root: B256,
@@ -99,14 +136,15 @@ pub struct SlotsProcessor {
     raw_blobs_first: &'static AtomicBool,
     /// The execution block that the processor last made part of the chain. The block time
     /// boundaries come from it and the next one (see `collect_block_time_boundaries`).
-    last_execution_block: Option<ExecutionBlockRef>,
+    last_execution_block: Option<ExecutionBlockHeader>,
     /// The first execution block that the processor made part of the chain.
-    first_execution_block: Option<ExecutionBlockRef>,
-    /// The block time boundaries that the processor found and did not send yet.
+    first_execution_block: Option<ExecutionBlockHeader>,
+    /// The block time boundaries that the processor found. The caller takes and sends them.
     pending_block_time_boundaries: Vec<BlockTimeBoundary>,
-    /// When true, the processor does not get the parent of its oldest execution block from the
-    /// execution client. The caller finds the boundaries between the two blocks from the range
-    /// before (see `Synchronizer::process_slots`).
+    /// Forward only. When true, the processor does not get the parent of its oldest execution
+    /// block from the execution client. The caller finds the boundaries between the two blocks
+    /// from the range before (see `Synchronizer::process_slots`). Back, the processor never gets
+    /// a block from outside its range: the caller finds the boundaries at the ends of the range.
     oldest_parent_from_caller: bool,
 }
 
@@ -130,7 +168,7 @@ impl SlotsProcessor {
     /// Sets the execution block that the previous processor made part of the chain last, so that
     /// the processor does not get it again from the execution client. Only for a processor that
     /// goes forward from that block.
-    pub fn with_last_execution_block(mut self, block: Option<ExecutionBlockRef>) -> Self {
+    pub fn with_last_execution_block(mut self, block: Option<ExecutionBlockHeader>) -> Self {
         self.last_execution_block = block;
         self
     }
@@ -142,25 +180,30 @@ impl SlotsProcessor {
         self
     }
 
-    pub fn first_execution_block(&self) -> Option<ExecutionBlockRef> {
+    pub fn first_execution_block(&self) -> Option<ExecutionBlockHeader> {
         self.first_execution_block
     }
 
-    pub fn last_execution_block(&self) -> Option<ExecutionBlockRef> {
+    pub fn last_execution_block(&self) -> Option<ExecutionBlockHeader> {
         self.last_execution_block
     }
 
-    /// Returns the block time boundaries that the processor found, and removes them from the
-    /// processor. The caller must send them.
-    pub fn take_block_time_boundaries(&mut self) -> Vec<BlockTimeBoundary> {
-        std::mem::take(&mut self.pending_block_time_boundaries)
+    /// The oldest and the newest execution blocks of the range that the processor went through
+    /// in `direction`.
+    pub fn range_ends(&self, direction: Direction) -> RangeEnds {
+        let (oldest, newest) = match direction {
+            Direction::Forward => (self.first_execution_block, self.last_execution_block),
+            Direction::Back => (self.last_execution_block, self.first_execution_block),
+        };
+
+        RangeEnds { oldest, newest }
     }
 
-    /// Sends the block time boundaries that the processor found.
-    pub async fn send_block_time_boundaries(&mut self) -> Result<(), ClientError> {
-        let boundaries = self.take_block_time_boundaries();
-
-        send_block_time_boundaries(self.context.as_ref(), boundaries).await
+    /// Returns the block time boundaries that the processor found, and removes them from the
+    /// processor. The caller must send them, and only after all the slots before each boundary
+    /// are indexed: Blobscan uses an hour when it has the boundaries at its start and at its end.
+    pub fn take_block_time_boundaries(&mut self) -> Vec<BlockTimeBoundary> {
+        std::mem::take(&mut self.pending_block_time_boundaries)
     }
 
     #[cfg(test)]
@@ -174,11 +217,10 @@ impl SlotsProcessor {
         initial_slot: u32,
         final_slot: u32,
     ) -> Result<(), SlotsProcessorError> {
-        let is_reverse_processing = initial_slot > final_slot;
-        let slots = if is_reverse_processing {
-            (final_slot..initial_slot).rev().collect::<Vec<_>>()
-        } else {
-            (initial_slot..final_slot).collect::<Vec<_>>()
+        let direction = Direction::of(initial_slot, final_slot);
+        let slots = match direction {
+            Direction::Forward => (initial_slot..final_slot).collect::<Vec<_>>(),
+            Direction::Back => (final_slot..initial_slot).rev().collect::<Vec<_>>(),
         };
 
         for current_slot in slots {
@@ -196,23 +238,12 @@ impl SlotsProcessor {
                 }
             };
 
-            self.process_block_header(block_header, !is_reverse_processing)
+            self.process_block_header(block_header, direction)
                 .await
                 .map_err(|error| SlotsProcessorError::FailedSlotsProcessing {
                     initial_slot,
                     final_slot,
                     failed_slot: current_slot,
-                    error,
-                })?;
-        }
-
-        if is_reverse_processing && !self.oldest_parent_from_caller {
-            self.collect_block_time_boundaries_before_last_block()
-                .await
-                .map_err(|error| SlotsProcessorError::FailedSlotsProcessing {
-                    initial_slot,
-                    final_slot,
-                    failed_slot: final_slot,
                     error,
                 })?;
         }
@@ -237,33 +268,25 @@ impl SlotsProcessor {
         let block_root = block_header.root;
         let slot = block_header.slot;
 
-        self.process_block_header(block_header, true)
+        self.process_block_header(block_header, Direction::Forward)
             .await
             .map_err(|error| SlotsProcessorError::FailedBlockProcessing {
                 block_root,
                 error,
                 slot,
-            })?;
-
-        // One block at a time: all the slots before this block are indexed, so its boundaries
-        // can be sent now.
-        self.send_block_time_boundaries().await.map_err(|error| {
-            SlotsProcessorError::FailedBlockProcessing {
-                block_root,
-                error: error.into(),
-                slot,
-            }
-        })
+            })
     }
 
-    /// Indexes the block of `block_header` and its block time boundaries. `forward` is true when
-    /// the processor goes through the slots in order. Only then does it detect reorgs.
+    /// Indexes the block of `block_header` and finds its block time boundaries.
     async fn process_block_header(
         &mut self,
         block_header: BlockHeader,
-        forward: bool,
+        direction: Direction,
     ) -> Result<(), SlotProcessingError> {
-        if forward && self.check_reorg(&block_header) {
+        if direction == Direction::Forward && self.check_reorg(&block_header) {
+            // The last execution block can be from the old chain. The first new block gets its
+            // parent from the execution client.
+            self.last_execution_block = None;
             self.process_reorg(&block_header).await?;
         }
 
@@ -274,7 +297,7 @@ impl SlotsProcessor {
             format!("Failed to index block with root '{block_root}' at slot {block_slot}")
         })?;
 
-        self.collect_block_time_boundaries(block_root, forward)
+        self.collect_block_time_boundaries(block_root, direction)
             .await
             .with_context(|| {
                 format!("Failed to find the block time boundaries of block with root '{block_root}' at slot {block_slot}")
@@ -486,102 +509,53 @@ impl SlotsProcessor {
 
     /// Finds the block time boundaries between the execution block that the block at
     /// `block_root` makes part of the chain and the execution block next to it. The processor
-    /// keeps them until the caller sends them.
+    /// keeps them until the caller takes them.
     ///
     /// - Forward: the boundaries are between the parent of the execution block and the execution
-    ///   block. The parent is usually the last execution block of the processor. If it is not
-    ///   (after a reorg, or the first block of the processor), the parent comes from the execution
-    ///   client. For the first block, the caller can find these boundaries instead (see
-    ///   `oldest_parent_from_caller`).
+    ///   block. The parent must be the last execution block of the processor. If the processor
+    ///   has no last execution block (its first block, or the first block after a reorg), the
+    ///   parent comes from the execution client. For the first block of a range, the caller can
+    ///   find these boundaries instead (see `oldest_parent_from_caller`).
     /// - Back: the boundaries are between the execution block and the last execution block of
-    ///   the processor, which is its child. The boundaries before the last block of the range are
-    ///   found at the end (see `collect_block_time_boundaries_before_last_block`). If the
-    ///   execution block is not the parent of the last block, a block is missing, and the slot
-    ///   fails.
+    ///   the processor, which must be its child. The caller finds the boundaries at the ends of
+    ///   the range (see `Synchronizer::process_slots`).
     ///
-    /// Blobscan uses an hour only when it has the boundaries at its start and at its end. Thus a
-    /// boundary must be sent only after all the slots before it are indexed. The callers do this:
-    /// `process_block` sends after each block, and the synchronizer sends after all the ranges
-    /// of a chunk are complete.
+    /// If the two blocks are not parent and child, an execution block is missing, and the slot
+    /// fails (see `execution_gap`).
     async fn collect_block_time_boundaries(
         &mut self,
         block_root: B256,
-        forward: bool,
+        direction: Direction,
     ) -> Result<(), SlotProcessingError> {
         let Some(execution_block) = self.get_canonical_execution_block(block_root).await? else {
             return Ok(());
         };
 
-        let parent_and_child = if forward {
-            let parent = match self.last_execution_block {
-                Some(last) if last.hash == execution_block.parent_hash => Some(last),
-                None if self.oldest_parent_from_caller => None,
-                _ => {
-                    self.fetch_execution_block(execution_block.parent_hash)
-                        .await?
-                }
-            };
-
-            parent.map(|parent| (parent, execution_block))
-        } else {
-            match self.last_execution_block {
-                Some(last) if last.parent_hash == execution_block.hash => {
-                    Some((execution_block, last))
-                }
-                // This block is not the parent of the last block. Thus the beacon node gave no
-                // header for a slot that has a block, and the processor skipped that block. A
-                // reorg cannot cause this, because the processor goes back through the
-                // finalized history. The skipped blocks and their blobs are not indexed, so
-                // stop here. Do not continue with missing data.
-                Some(last) => {
-                    return Err(anyhow!(
-                        "Execution gap: block {} ('{}') is not the parent of block {} ('{}'). Missing execution blocks: {}. The beacon node gave no header for a slot that has a block. Make sure that the beacon node has all the blocks of this range",
-                        execution_block.number,
-                        execution_block.hash,
-                        last.number,
-                        last.hash,
-                        last.number.saturating_sub(execution_block.number + 1),
-                    )
-                    .into());
-                }
-                None => None,
-            }
+        let parent_and_child = match (direction, self.last_execution_block) {
+            (Direction::Forward, Some(last)) => Some((last, execution_block)),
+            (Direction::Forward, None) if self.oldest_parent_from_caller => None,
+            (Direction::Forward, None) => self
+                .fetch_execution_block(execution_block.parent_hash)
+                .await?
+                .map(|parent| (parent, execution_block)),
+            (Direction::Back, Some(last)) => Some((execution_block, last)),
+            (Direction::Back, None) => None,
         };
 
         if let Some((parent, child)) = parent_and_child {
-            self.add_block_time_boundaries(&parent, &child);
+            let boundaries = boundaries_between(
+                &parent,
+                &child,
+                self.context.network().fork_activation_times,
+            )?;
+
+            self.pending_block_time_boundaries.extend(boundaries);
         }
 
         self.first_execution_block.get_or_insert(execution_block);
         self.last_execution_block = Some(execution_block);
 
         Ok(())
-    }
-
-    /// Finds the block time boundaries between the last execution block of the processor and its
-    /// parent. When the processor goes back, the last block of the range has no next block in
-    /// the range, so its boundaries are found here.
-    async fn collect_block_time_boundaries_before_last_block(
-        &mut self,
-    ) -> Result<(), SlotProcessingError> {
-        let Some(last) = self.last_execution_block else {
-            return Ok(());
-        };
-
-        if let Some(parent) = self.fetch_execution_block(last.parent_hash).await? {
-            self.add_block_time_boundaries(&parent, &last);
-        }
-
-        Ok(())
-    }
-
-    fn add_block_time_boundaries(&mut self, parent: &ExecutionBlockRef, child: &ExecutionBlockRef) {
-        self.pending_block_time_boundaries
-            .extend(boundaries_between(
-                parent,
-                child,
-                self.context.network().fork_activation_times,
-            ));
     }
 
     /// Returns the execution block that the block at `block_root` makes part of the chain (see
@@ -592,7 +566,7 @@ impl SlotsProcessor {
     async fn get_canonical_execution_block(
         &self,
         block_root: B256,
-    ) -> Result<Option<ExecutionBlockRef>, SlotProcessingError> {
+    ) -> Result<Option<ExecutionBlockHeader>, SlotProcessingError> {
         let beacon_block = self
             .get_beacon_block(block_root)
             .await?
@@ -604,7 +578,7 @@ impl SlotsProcessor {
                 block_number,
                 parent_hash,
                 timestamp,
-            }) => Ok(Some(ExecutionBlockRef {
+            }) => Ok(Some(ExecutionBlockHeader {
                 hash: block_hash,
                 parent_hash,
                 number: block_number.into(),
@@ -636,29 +610,21 @@ impl SlotsProcessor {
     async fn fetch_execution_block(
         &self,
         hash: B256,
-    ) -> Result<Option<ExecutionBlockRef>, SlotProcessingError> {
+    ) -> Result<Option<ExecutionBlockHeader>, SlotProcessingError> {
         if hash == B256::ZERO {
             return Ok(None);
         }
 
         let provider = self.context.provider();
         let header = retry_on_none(
-            || async move {
-                provider
-                    .client()
-                    .request::<_, Option<ExecutionBlockHeaderResponse>>(
-                        "eth_getBlockByHash",
-                        (hash, false),
-                    )
-                    .await
-            },
+            || get_block_header_by_hash(provider, hash),
             RETRY_MAX_ATTEMPTS,
             RETRY_DELAY,
         )
         .await?
         .with_context(|| format!("Execution block '{hash}' not found"))?;
 
-        Ok(Some(header.into()))
+        Ok(Some(header))
     }
 
     /// Returns the beacon block at `block_root`. It comes from `recent_blocks` if the processor
@@ -872,7 +838,7 @@ impl SlotsProcessor {
                                 // The boundaries before the reorg can have blocks that are not
                                 // part of the chain now. Send the boundaries of the new blocks.
                                 // They replace the old ones.
-                                self.collect_block_time_boundaries(block.root, true)
+                                self.collect_block_time_boundaries(block.root, Direction::Forward)
                                     .instrument(reorg_span)
                                     .await
                                     .with_context(|| {
@@ -977,28 +943,4 @@ impl SlotsProcessor {
 
         Ok(None)
     }
-}
-
-/// Sends `boundaries` to Blobscan in one call. Does nothing when there are none.
-pub async fn send_block_time_boundaries(
-    context: &dyn CommonContext,
-    boundaries: Vec<BlockTimeBoundary>,
-) -> Result<(), ClientError> {
-    if boundaries.is_empty() {
-        return Ok(());
-    }
-
-    let boundary_times = boundaries
-        .iter()
-        .map(|boundary| boundary.boundary_time)
-        .collect::<Vec<_>>();
-
-    context
-        .blobscan_client()
-        .index_block_time_boundaries(boundaries)
-        .await?;
-
-    info!(?boundary_times, "Block time boundaries indexed");
-
-    Ok(())
 }

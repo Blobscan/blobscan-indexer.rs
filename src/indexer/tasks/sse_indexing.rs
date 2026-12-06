@@ -269,6 +269,11 @@ impl SSEIndexingTask {
                                                 }
                                             }
                                             catchup_sync_rx = None;
+                                            // The slots before the first head are indexed, or
+                                            // the checkpoint is restored above. In the two cases,
+                                            // live mode is again the only task that indexes, so
+                                            // this head sends the held boundaries with its own.
+                                            sse_synchronizer.set_hold_block_time_boundaries(false);
                                         }
 
                                         if is_first_event {
@@ -298,6 +303,13 @@ impl SSEIndexingTask {
 
                                                     sse_synchronizer.set_checkpoint(None);
                                                     sse_synchronizer.set_last_synced_block(None);
+                                                    // A head boundary can be the end of an hour
+                                                    // that catch-up has not indexed yet. Keep the
+                                                    // boundaries until catch-up is complete. If
+                                                    // the task reconnects first, they are lost,
+                                                    // but the new catch-up finds them again.
+                                                    sse_synchronizer
+                                                        .set_hold_block_time_boundaries(true);
                                                 }
                                             }
                                         }
