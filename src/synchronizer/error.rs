@@ -22,6 +22,12 @@ pub enum SynchronizerError {
         slot: u32,
         error: crate::clients::common::ClientError,
     },
+    #[error("Failed to index the block time boundaries of slots {initial_slot} to {final_slot}: {error:#}")]
+    FailedBlockTimeBoundariesIndexing {
+        initial_slot: u32,
+        final_slot: u32,
+        error: anyhow::Error,
+    },
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }

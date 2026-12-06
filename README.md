@@ -97,17 +97,29 @@ boundaries to `PUT /indexer/block-time-boundaries`.
 
 A boundary time is a full UTC hour or a fork activation time of the network.
 Its boundary is the last execution block before that time: its number, hash and
-timestamp. The indexer sends it when it gets to the first block at or after the
-boundary time, after it indexed the slots before that block. When it syncs back,
-it sends the boundary when it gets to the block before the boundary time. If a
-gap between two blocks has more than one boundary time, each one gets the same
+timestamp. The indexer finds it from two consecutive blocks: the parent is the
+boundary of each boundary time after the parent and at or before the child. If
+a gap between two blocks has more than one boundary time, each one gets the same
 block.
 
-The first block of a range gets its parent from the execution client, so a
-boundary between two ranges is not lost. From Gloas on, the number and the
-timestamp of a payload also come from the execution client. After a reorg, the
-indexer sends the boundaries of the new blocks again, and Blobscan replaces the
-old ones.
+Blobscan uses an hour only when it has the boundaries at its start and at its
+end. Thus the indexer sends a boundary only after it indexed all the slots
+before it:
+
+- When it syncs, it processes the ranges of a chunk at the same time, and an
+  hour can be in more than one range. It sends all the boundaries of the chunk
+  in one call, after all the ranges are complete. The boundaries between two
+  ranges come from the last block of one range and the first block of the next.
+  If the first block is not the child of the last block, a block is missing,
+  and the chunk fails.
+- In live mode, it sends the boundaries of each head at once. It keeps the
+  execution block of the previous head, so it does not get it again from the
+  execution client.
+
+The first block of a sync gets its parent from the execution client. From Gloas
+on, the number and the timestamp of a payload also come from the execution
+client. After a reorg, the indexer sends the boundaries of the new blocks again,
+and Blobscan replaces the old ones.
 
 Blobscan refuses a boundary time that is not a full hour or a fork activation
 time that it knows. The fork activation times of each network are in

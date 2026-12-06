@@ -10,12 +10,17 @@ use tracing::{debug, info, Instrument};
 use mockall::automock;
 
 use crate::{
+    clients::blobscan::types::BlockTimeBoundary,
     clients::{
         beacon::types::{BlockHeader, BlockId},
         blobscan::types::BlockchainSyncState,
     },
     context::CommonContext,
-    slots_processor::{error::SlotsProcessorError, SlotsProcessor},
+    slots_processor::{
+        block_time_boundaries::{boundaries_between_ranges, ExecutionBlockRef, RangeEnds},
+        error::SlotsProcessorError,
+        send_block_time_boundaries, SlotsProcessor,
+    },
 };
 
 use self::error::{SlotsChunksErrors, SynchronizerError};
@@ -45,6 +50,17 @@ pub struct Synchronizer {
     min_slots_per_thread: u32,
     checkpoint: Option<CheckpointType>,
     last_synced_block: Option<BlockHeader>,
+    /// The execution block that `last_synced_block` or a block before it made part of the
+    /// chain last. Only when the synchronizer goes forward. The next processor starts from it, so
+    /// that it does not get it again from the execution client.
+    last_synced_execution_block: Option<ExecutionBlockRef>,
+}
+
+/// What the processor of one range of slots returns.
+struct RangeOutcome {
+    last_processed_block: Option<BlockHeader>,
+    ends: RangeEnds,
+    block_time_boundaries: Vec<BlockTimeBoundary>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,6 +102,7 @@ impl SynchronizerBuilder {
             min_slots_per_thread: self.min_slots_per_thread,
             checkpoint: self.checkpoint,
             last_synced_block: self.last_synced_block.clone(),
+            last_synced_execution_block: None,
         }
     }
 }
@@ -102,7 +119,7 @@ impl Synchronizer {
         let num_threads = std::cmp::max(1, unprocessed_slots / slots_per_thread);
         let remaining_slots = unprocessed_slots % num_threads;
 
-        let mut handles: Vec<JoinHandle<Result<Option<BlockHeader>, SlotsProcessorError>>> = vec![];
+        let mut handles: Vec<JoinHandle<Result<RangeOutcome, SlotsProcessorError>>> = vec![];
 
         for i in 0..num_threads {
             let is_first_thread = i == 0;
@@ -136,13 +153,48 @@ impl Synchronizer {
             let mut slots_processor =
                 SlotsProcessor::new(self.context.clone(), last_processed_block_header);
 
+            if is_first_thread && !is_reverse_sync {
+                slots_processor =
+                    slots_processor.with_last_execution_block(self.last_synced_execution_block);
+            }
+
+            // The range with the oldest slots gets the parent of its oldest execution block from
+            // the execution client. For the other ranges, the range before gives it (see below).
+            let has_oldest_slots = if is_reverse_sync {
+                is_last_thread
+            } else {
+                is_first_thread
+            };
+
+            if !has_oldest_slots {
+                slots_processor = slots_processor.with_oldest_parent_from_caller();
+            }
+
             let handle = tokio::spawn(
                 async move {
                     slots_processor
                         .process_slots(thread_initial_slot, thread_final_slot)
                         .await?;
 
-                    Ok(slots_processor.last_processed_block)
+                    let first = slots_processor.first_execution_block();
+                    let last = slots_processor.last_execution_block();
+                    let ends = if is_reverse_sync {
+                        RangeEnds {
+                            oldest: last,
+                            newest: first,
+                        }
+                    } else {
+                        RangeEnds {
+                            oldest: first,
+                            newest: last,
+                        }
+                    };
+
+                    Ok(RangeOutcome {
+                        block_time_boundaries: slots_processor.take_block_time_boundaries(),
+                        last_processed_block: slots_processor.last_processed_block,
+                        ends,
+                    })
                 }
                 .instrument(synchronizer_thread_span)
                 .in_current_span(),
@@ -155,14 +207,17 @@ impl Synchronizer {
 
         let mut errors = vec![];
         let mut last_thread_block: Option<BlockHeader> = None;
+        let mut outcomes = vec![];
 
         for handle in handle_outputs {
             match handle {
                 Ok(thread_result) => match thread_result {
-                    Ok(thread_block_header) => {
-                        if let Some(block_header) = thread_block_header {
+                    Ok(outcome) => {
+                        if let Some(block_header) = outcome.last_processed_block.clone() {
                             last_thread_block = Some(block_header);
                         }
+
+                        outcomes.push(outcome);
                     }
                     Err(error) => errors.push(error),
                 },
@@ -182,9 +237,57 @@ impl Synchronizer {
             });
         }
 
+        // All the ranges are complete, so all the slots of the chunk are indexed. Only now can
+        // the block time boundaries be sent: Blobscan uses an hour when it has the boundaries at
+        // its start and at its end, and an hour can be in more than one range.
+        let ranges = if is_reverse_sync {
+            outcomes
+                .iter()
+                .rev()
+                .map(|outcome| outcome.ends)
+                .collect::<Vec<_>>()
+        } else {
+            outcomes
+                .iter()
+                .map(|outcome| outcome.ends)
+                .collect::<Vec<_>>()
+        };
+        let mut boundaries =
+            boundaries_between_ranges(&ranges, self.context.network().fork_activation_times)
+                .map_err(
+                    |error| SynchronizerError::FailedBlockTimeBoundariesIndexing {
+                        initial_slot: from_slot,
+                        final_slot: to_slot,
+                        error,
+                    },
+                )?;
+
+        boundaries.extend(
+            outcomes
+                .iter_mut()
+                .flat_map(|outcome| std::mem::take(&mut outcome.block_time_boundaries)),
+        );
+        boundaries.sort_by_key(|boundary| boundary.boundary_time);
+
+        send_block_time_boundaries(self.context.as_ref(), boundaries)
+            .await
+            .map_err(
+                |error| SynchronizerError::FailedBlockTimeBoundariesIndexing {
+                    initial_slot: from_slot,
+                    final_slot: to_slot,
+                    error: error.into(),
+                },
+            )?;
+
         if let Some(last_thread_block) = last_thread_block {
             self.last_synced_block = Some(last_thread_block);
         }
+
+        self.last_synced_execution_block = if is_reverse_sync {
+            None
+        } else {
+            ranges.iter().rev().find_map(|range| range.newest)
+        };
 
         Ok(())
     }
@@ -254,17 +357,23 @@ impl CommonSynchronizer for Synchronizer {
 
     fn set_last_synced_block(&mut self, last_synced_block: Option<BlockHeader>) {
         self.last_synced_block = last_synced_block;
+        // The execution block of the new last synced block is not known.
+        self.last_synced_execution_block = None;
     }
 
     async fn sync_block(&mut self, block_id: BlockId) -> SynchronizerResult {
         let mut slots_processor =
-            SlotsProcessor::new(self.context.clone(), self.last_synced_block.clone());
+            SlotsProcessor::new(self.context.clone(), self.last_synced_block.clone())
+                .with_last_execution_block(self.last_synced_execution_block);
 
         slots_processor.process_block(block_id).await?;
+
+        let last_execution_block = slots_processor.last_execution_block();
 
         if let Some(block_header) = slots_processor.last_processed_block {
             self.save_sync_progress(block_header.slot).await?;
             self.last_synced_block = Some(block_header);
+            self.last_synced_execution_block = last_execution_block;
         }
 
         Ok(())

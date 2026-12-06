@@ -88,6 +88,50 @@ pub fn boundaries_between(
         .collect()
 }
 
+/// The first and the last execution blocks of a range of slots, in the order of the chain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RangeEnds {
+    pub oldest: Option<ExecutionBlockRef>,
+    pub newest: Option<ExecutionBlockRef>,
+}
+
+/// Returns the boundaries between ranges of slots next to each other: between the newest block
+/// of a range and the oldest block of the next range. `ranges` is in the order of the chain,
+/// the oldest range first. A range without execution blocks is skipped.
+///
+/// Returns an error if the newest block of a range is not the parent of the oldest block of the
+/// next range: an execution block between the two ranges is missing.
+pub fn boundaries_between_ranges(
+    ranges: &[RangeEnds],
+    fork_activation_times: &[u64],
+) -> anyhow::Result<Vec<BlockTimeBoundary>> {
+    let mut boundaries = vec![];
+    let mut previous_newest: Option<ExecutionBlockRef> = None;
+
+    for range in ranges {
+        if let (Some(parent), Some(child)) = (previous_newest, range.oldest) {
+            if child.parent_hash != parent.hash {
+                anyhow::bail!(
+                    "Execution gap between two ranges: block {} ('{}') is not the parent of block {} ('{}'). Missing execution blocks: {}. The beacon node gave no header for a slot that has a block",
+                    parent.number,
+                    parent.hash,
+                    child.number,
+                    child.hash,
+                    child.number.saturating_sub(parent.number + 1),
+                );
+            }
+
+            boundaries.extend(boundaries_between(&parent, &child, fork_activation_times));
+        }
+
+        if range.newest.is_some() {
+            previous_newest = range.newest;
+        }
+    }
+
+    Ok(boundaries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +233,54 @@ mod tests {
                 "blockTimestamp": HOUR - 12,
             })
         );
+    }
+
+    fn range(oldest: Option<ExecutionBlockRef>, newest: Option<ExecutionBlockRef>) -> RangeEnds {
+        RangeEnds { oldest, newest }
+    }
+
+    /// Three ranges: the boundary between the first two is found, the second and the third
+    /// have no boundary time between them.
+    #[test]
+    fn the_boundaries_between_ranges_come_from_their_ends() {
+        let ranges = [
+            range(Some(block(1, HOUR - 48)), Some(block(2, HOUR - 36))),
+            range(Some(block(3, HOUR - 24)), Some(block(4, HOUR - 12))),
+            range(Some(block(5, HOUR)), Some(block(6, HOUR + 12))),
+        ];
+
+        assert_eq!(
+            boundaries_between_ranges(&ranges, &[]).unwrap(),
+            boundaries_between(&block(4, HOUR - 12), &block(5, HOUR), &[])
+        );
+    }
+
+    /// A range without execution blocks (only missed slots) is skipped: the ranges before and
+    /// after it are joined.
+    #[test]
+    fn a_range_without_blocks_is_skipped() {
+        let ranges = [
+            range(Some(block(1, HOUR - 24)), Some(block(2, HOUR - 12))),
+            range(None, None),
+            range(Some(block(3, HOUR)), Some(block(3, HOUR))),
+        ];
+
+        assert_eq!(
+            boundaries_between_ranges(&ranges, &[]).unwrap(),
+            boundaries_between(&block(2, HOUR - 12), &block(3, HOUR), &[])
+        );
+    }
+
+    /// Block 3 is missing between the two ranges.
+    #[test]
+    fn a_missing_block_between_ranges_is_an_error() {
+        let ranges = [
+            range(Some(block(1, HOUR - 36)), Some(block(2, HOUR - 24))),
+            range(Some(block(4, HOUR)), Some(block(4, HOUR))),
+        ];
+
+        let error = boundaries_between_ranges(&ranges, &[]).unwrap_err();
+
+        assert!(error.to_string().contains("Execution gap"), "{error}");
     }
 }
