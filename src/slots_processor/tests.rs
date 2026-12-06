@@ -1451,6 +1451,35 @@ async fn back_sends_the_boundaries_and_those_before_the_end_of_the_range() {
     );
 }
 
+/// Back: the beacon node gives no header for slot 12, but slot 12 has a block (0x0c). Thus the
+/// block at slot 11 is not the parent of the block at slot 13. The slot fails, so that the
+/// indexer does not continue without the block and its blobs.
+#[tokio::test(start_paused = true)]
+async fn back_fails_when_the_beacon_node_skips_a_block() {
+    let chain = vec![
+        payload_block(0xa0, 10, 0x90, 0x0a, 0x09, HOUR - 36),
+        payload_block(0xb0, 11, 0xa0, 0x0b, 0x0a, HOUR - 24),
+        payload_block(0xd0, 13, 0xc0, 0x0d, 0x0c, HOUR),
+    ];
+    let mut h = boundary_harness(chain, vec![], &[]);
+
+    let error = h.processor.process_slots(14, 10).await.unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            SlotsProcessorError::FailedSlotsProcessing {
+                failed_slot: 11,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let message = crate::utils::error::format_error_chain(&error);
+    assert!(message.contains("Execution gap"), "{message}");
+    assert!(h.boundaries.lock().unwrap().is_empty());
+}
+
 /// The genesis block has no parent, so there is no block before its time.
 #[tokio::test(start_paused = true)]
 async fn the_genesis_block_has_no_boundary() {

@@ -432,7 +432,8 @@ impl SlotsProcessor {
     ///   client.
     /// - Back: the boundaries are between the execution block and the last execution block of
     ///   the processor, which is its child. The boundaries before the last block of the range are
-    ///   sent at the end (see `index_block_time_boundaries_before_last_block`).
+    ///   sent at the end (see `index_block_time_boundaries_before_last_block`). If the execution
+    ///   block is not the parent of the last block, a block is missing, and the slot fails.
     ///
     /// Thus a boundary is sent only after the processor processed all the slots between the
     /// boundary block and the boundary time, in the direction that it goes. When ranges are
@@ -463,11 +464,21 @@ impl SlotsProcessor {
                 Some(last) if last.parent_hash == execution_block.hash => {
                     Some((execution_block, last))
                 }
-                // A gap in the range: send the boundaries before the last block now.
-                Some(_) => {
-                    self.index_block_time_boundaries_before_last_block().await?;
-
-                    None
+                // This block is not the parent of the last block. Thus the beacon node gave no
+                // header for a slot that has a block, and the processor skipped that block. A
+                // reorg cannot cause this, because the processor goes back through the
+                // finalized history. The skipped blocks and their blobs are not indexed, so
+                // stop here. Do not continue with missing data.
+                Some(last) => {
+                    return Err(anyhow!(
+                        "Execution gap: block {} ('{}') is not the parent of block {} ('{}'). Missing execution blocks: {}. The beacon node gave no header for a slot that has a block. Make sure that the beacon node has all the blocks of this range",
+                        execution_block.number,
+                        execution_block.hash,
+                        last.number,
+                        last.hash,
+                        last.number.saturating_sub(execution_block.number + 1),
+                    )
+                    .into());
                 }
                 None => None,
             }

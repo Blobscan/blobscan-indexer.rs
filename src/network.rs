@@ -158,3 +158,96 @@ impl FromStr for NetworkName {
         Ok(network)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use chrono::DateTime;
+    use serde::Deserialize;
+
+    use super::{EVMNetworkName, Network};
+
+    /// The fork list of Blobscan (`chain_forks.json`, made from `@blobscan/chains`). Set
+    /// `CHAIN_FORKS_URL` to use a different copy.
+    const DEFAULT_CHAIN_FORKS_URL: &str = "https://raw.githubusercontent.com/Blobscan/blobscan/master/apps/dagster/src/analytics/defs/chain_forks.json";
+
+    /// All the preset networks. When you add a network, add it here too.
+    const PRESET_NETWORKS: [EVMNetworkName; 7] = [
+        EVMNetworkName::Mainnet,
+        EVMNetworkName::Goerli,
+        EVMNetworkName::Sepolia,
+        EVMNetworkName::Holesky,
+        EVMNetworkName::Hoodi,
+        EVMNetworkName::Gnosis,
+        EVMNetworkName::Chiado,
+    ];
+
+    #[derive(Deserialize)]
+    struct ChainForks {
+        forks: Vec<Fork>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Fork {
+        activation_date: String,
+    }
+
+    /// Blobscan refuses a fork activation time that it does not know, and it gives NULL metrics
+    /// at a fork that the indexer does not know. This test makes sure that the two lists are the
+    /// same. It downloads the list, so it does not run by default. CI runs it with `--ignored`.
+    #[tokio::test]
+    #[ignore = "downloads chain_forks.json from the Blobscan repository"]
+    async fn fork_activation_times_match_blobscan() {
+        let url = std::env::var("CHAIN_FORKS_URL")
+            .unwrap_or_else(|_| DEFAULT_CHAIN_FORKS_URL.to_string());
+        let chain_forks = reqwest::get(&url)
+            .await
+            .and_then(|response| response.error_for_status())
+            .unwrap_or_else(|error| panic!("Failed to download '{url}': {error}"))
+            .json::<HashMap<String, ChainForks>>()
+            .await
+            .unwrap_or_else(|error| panic!("Failed to read '{url}': {error}"));
+
+        let mismatches = PRESET_NETWORKS
+            .into_iter()
+            .filter_map(|name| {
+                let network = Network::new(name);
+                // A chain that Blobscan does not know gets only the full hours.
+                let expected = chain_forks
+                    .get(&network.chain_id.to_string())
+                    .map(|chain| {
+                        chain
+                            .forks
+                            .iter()
+                            .map(|fork| {
+                                DateTime::parse_from_rfc3339(&fork.activation_date)
+                                    .unwrap_or_else(|error| {
+                                        panic!(
+                                            "Bad activation date '{}': {error}",
+                                            fork.activation_date
+                                        )
+                                    })
+                                    .timestamp() as u64
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+
+                (network.fork_activation_times != expected.as_slice()).then(|| {
+                    format!(
+                        "{name} (chain {}): the indexer has {:?}, Blobscan has {expected:?}",
+                        network.chain_id, network.fork_activation_times
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+
+        assert!(
+            mismatches.is_empty(),
+            "The fork activation times in src/network.rs are not the same as in {url}:\n{}",
+            mismatches.join("\n")
+        );
+    }
+}
