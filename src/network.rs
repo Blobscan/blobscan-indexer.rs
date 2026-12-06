@@ -173,12 +173,12 @@ mod tests {
     use super::{EVMNetworkName, Network};
 
     /// The URL of the fork list of Blobscan (`chain_forks.json`, made from `@blobscan/chains`)
-    /// at the Blobscan git ref `BLOBSCAN_REF`. The default ref is `master`.
+    /// at the Blobscan git ref `BLOBSCAN_REF`. The default ref is `main`.
     fn chain_forks_url() -> String {
         let blobscan_ref = std::env::var("BLOBSCAN_REF")
             .ok()
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "master".to_string());
+            .unwrap_or_else(|| "main".to_string());
 
         format!("https://raw.githubusercontent.com/Blobscan/blobscan/{blobscan_ref}/apps/dagster/src/analytics/defs/chain_forks.json")
     }

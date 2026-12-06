@@ -16,7 +16,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   # The test builds the URL of chain_forks.json from this ref.
-  BLOBSCAN_REF: ${{ vars.BLOBSCAN_REF || 'master' }}
+  BLOBSCAN_REF: ${{ vars.BLOBSCAN_REF || 'main' }}
 
 jobs:
   check-chain-forks:
