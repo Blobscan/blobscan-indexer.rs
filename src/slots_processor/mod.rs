@@ -71,6 +71,24 @@ pub struct BlockData {
     pub execution_block_hash: B256,
 }
 
+/// The block where `get_canonical_block_path` stops.
+#[derive(Debug, Clone, Copy)]
+enum PathEnd<'a> {
+    /// The block that makes the payload of this Blobscan block part of the chain.
+    BlobscanBlock(&'a BlobscanBlock),
+    /// This beacon block.
+    BeaconBlock(&'a BlockHeader),
+}
+
+impl PathEnd<'_> {
+    fn slot(&self) -> u32 {
+        match self {
+            PathEnd::BlobscanBlock(block) => block.slot,
+            PathEnd::BeaconBlock(header) => header.slot,
+        }
+    }
+}
+
 impl From<&BlockData> for BlockHeader {
     fn from(block: &BlockData) -> Self {
         BlockHeader {
@@ -539,7 +557,7 @@ impl SlotsProcessor {
 
     /// Handles reorgs by rewinding the blobscan blocks to the common ancestor and forwarding to the new head.
     async fn process_reorg(&mut self, new_head_header: &BlockHeader) -> Result<(), anyhow::Error> {
-        if let Some(old_head_header) = self.last_processed_block.as_ref() {
+        if let Some(old_head_header) = self.last_processed_block.clone() {
             let mut current_old_slot = old_head_header.slot;
             let mut reorg_depth = 0;
 
@@ -555,7 +573,10 @@ impl SlotsProcessor {
                     .await?
                 {
                     let canonical_block_path = self
-                        .get_canonical_block_path(&old_blobscan_block, new_head_header.root)
+                        .get_canonical_block_path(
+                            PathEnd::BlobscanBlock(&old_blobscan_block),
+                            new_head_header.root,
+                        )
                         .await?;
 
                     // If a path exists, we've found the common ancient block
@@ -583,28 +604,8 @@ impl SlotsProcessor {
 
                         info!(rewinded_blocks = ?rewinded_blocks, forwarded_blocks = ?forwarded_blocks, "Reorg handled!");
 
-                        let canonical_block_headers: Vec<BlockHeader> = canonical_block_path
-                            .iter()
-                            .map(|block| block.into())
-                            .collect::<Vec<_>>();
-
-                        // If the new canonical block path includes blocks beyond the new head block,
-                        // they were skipped and must be processed.
-                        for block in canonical_block_headers.iter() {
-                            if block.slot != new_head_header.slot {
-                                let reorg_span = tracing::info_span!(
-                                    parent: &tracing::Span::current(),
-                                    "forwarded_block",
-                                );
-
-                                self.index_block(block.root)
-                                    .instrument(reorg_span)
-                                    .await
-                                    .with_context(|| {
-                                        "Failed to sync forwarded block".to_string()
-                                    })?;
-                            }
-                        }
+                        self.index_forwarded_blocks(&canonical_block_path, new_head_header)
+                            .await?;
 
                         return Ok(());
                     }
@@ -622,23 +623,75 @@ impl SlotsProcessor {
                 return Err(anyhow!("{rewinded_blocks_count} Blobscan blocks to rewind detected but no common ancestor found"));
             }
 
+            // Blobscan has no block in the last slots, because it stores only the blocks with
+            // blobs. The new head can still be on the chain of the last processed block: the
+            // processor did not get the blocks between them (for example, their head events were
+            // lost). Go back from the new head to the last processed block, and index the blocks
+            // between them. Blobscan has none of these blocks, so it has nothing to rewind.
+            if let Some(canonical_block_path) = self
+                .get_canonical_block_path(
+                    PathEnd::BeaconBlock(&old_head_header),
+                    new_head_header.root,
+                )
+                .await?
+            {
+                let canonical_block_path =
+                    canonical_block_path.into_iter().rev().collect::<Vec<_>>();
+
+                info!(
+                    old_head_slot = old_head_header.slot,
+                    new_head_slot = new_head_header.slot,
+                    skipped_blocks = canonical_block_path.len().saturating_sub(1),
+                    "No reorg: the new head is on the chain of the last processed block. Indexing the skipped blocks"
+                );
+
+                self.index_forwarded_blocks(&canonical_block_path, new_head_header)
+                    .await?;
+
+                return Ok(());
+            }
+
             info!("Skipping reorg handling: no Blobscan blocks to rewind found");
         }
 
         Ok(())
     }
 
-    /// Returns the canonical blocks from the head block down to the block that makes the payload
-    /// of `blobscan_block` part of the chain. That last block is not in the result.
+    /// Indexes the blocks of `canonical_block_path` (oldest first) that the processor did not
+    /// process. The new head is not indexed here: the caller indexes it.
+    async fn index_forwarded_blocks(
+        &self,
+        canonical_block_path: &[BlockData],
+        new_head_header: &BlockHeader,
+    ) -> Result<(), anyhow::Error> {
+        for block in canonical_block_path {
+            if block.slot != new_head_header.slot {
+                let reorg_span = tracing::info_span!(
+                    parent: &tracing::Span::current(),
+                    "forwarded_block",
+                );
+
+                self.index_block(block.root)
+                    .instrument(reorg_span)
+                    .await
+                    .with_context(|| "Failed to sync forwarded block".to_string())?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns the canonical blocks from the head block down to `end`. The `end` block is not in
+    /// the result.
     ///
-    /// Returns `None` if `blobscan_block` is not on the chain of the head block.
+    /// Returns `None` if `end` is not on the chain of the head block.
     ///
     /// Each block in the result makes a new execution payload part of the chain (see
     /// `Block::canonical_payload_hash`). `execution_block_hash` is the hash of that payload. A
     /// block that makes no payload part of the chain is not in the result.
     async fn get_canonical_block_path(
         &self,
-        blobscan_block: &BlobscanBlock,
+        end: PathEnd<'_>,
         head_block_root: B256,
     ) -> Result<Option<Vec<BlockData>>> {
         let mut canonical_execution_blocks: Vec<BlockData> = vec![];
@@ -655,8 +708,14 @@ impl SlotsProcessor {
         while canonical_block.parent_root != B256::ZERO {
             let canonical_block_parent_root = canonical_block.parent_root;
 
-            if canonical_block.slot < blobscan_block.slot {
+            if canonical_block.slot < end.slot() {
                 return Ok(None);
+            }
+
+            if let PathEnd::BeaconBlock(end_header) = end {
+                if current_canonical_block_root == end_header.root {
+                    return Ok(Some(canonical_execution_blocks));
+                }
             }
 
             // Only a Gloas block needs its parent to find its payload. For a block before Gloas,
@@ -675,8 +734,10 @@ impl SlotsProcessor {
             if let Some(execution_block_hash) =
                 canonical_block.canonical_payload_hash(parent_block.as_ref())
             {
-                if execution_block_hash == blobscan_block.hash {
-                    return Ok(Some(canonical_execution_blocks));
+                if let PathEnd::BlobscanBlock(blobscan_block) = end {
+                    if execution_block_hash == blobscan_block.hash {
+                        return Ok(Some(canonical_execution_blocks));
+                    }
                 }
 
                 canonical_execution_blocks.push(BlockData {
