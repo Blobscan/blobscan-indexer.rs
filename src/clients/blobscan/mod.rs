@@ -15,7 +15,8 @@ use crate::{clients::common::ClientResult, json_get, json_put};
 use self::{
     jwt_manager::{Config as JWTManagerConfig, JWTManager},
     types::{
-        Blob, Block, BlockchainSyncState, GetSyncStateResponse, IndexRequestBody, Transaction,
+        Blob, Block, BlockTimeBoundary, BlockchainSyncState, GetSyncStateResponse,
+        IndexBlockTimeBoundariesRequestBody, IndexRequestBody, Transaction,
         UpdateSyncStateRequestBody,
     },
 };
@@ -35,6 +36,11 @@ pub trait CommonBlobscanClient: Send + Sync + Debug {
         block: Block,
         transactions: Vec<Transaction>,
         blobs: Vec<Blob>,
+    ) -> ClientResult<()>;
+    /// Sends block time boundaries. A boundary that Blobscan already has is replaced.
+    async fn index_block_time_boundaries(
+        &self,
+        boundaries: Vec<BlockTimeBoundary>,
     ) -> ClientResult<()>;
     async fn get_block(&self, slot: u32) -> ClientResult<Option<BlobscanBlock>>;
     async fn handle_reorg(
@@ -94,6 +100,17 @@ impl CommonBlobscanClient for BlobscanClient {
         };
 
         json_put!(&self.client, url, token, &body, self.exp_backoff.clone()).map(|_: Option<()>| ())
+    }
+
+    async fn index_block_time_boundaries(
+        &self,
+        boundaries: Vec<BlockTimeBoundary>,
+    ) -> ClientResult<()> {
+        let url = self.base_url.join("indexer/block-time-boundaries")?;
+        let token = self.jwt_manager.get_token()?;
+        let body = IndexBlockTimeBoundariesRequestBody { boundaries };
+
+        json_put!(&self.client, url, token, &body, self.exp_backoff).map(|_: Option<()>| ())
     }
 
     async fn get_block(&self, slot: u32) -> ClientResult<Option<BlobscanBlock>> {
