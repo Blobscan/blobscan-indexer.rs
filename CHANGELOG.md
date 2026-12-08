@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/Blobscan/blobscan-indexer.rs/compare/v0.8.0...v0.9.0) - 2026-12-08
+
+### Added
+
+- index block time boundaries ([#161](https://github.com/Blobscan/blobscan-indexer.rs/pull/161))
+
+### Other
+
+- add a security policy
+
 ## [0.8.0](https://github.com/Blobscan/blobscan-indexer.rs/compare/v0.7.2...v0.8.0) - 2026-11-15
 
 ### Added
