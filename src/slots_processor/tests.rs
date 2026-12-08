@@ -1263,7 +1263,7 @@ async fn indexes_receipt_fees_and_calldata_even_when_execution_fails() {
 
 #[tokio::test(start_paused = true)]
 async fn retries_a_receipt_that_is_not_yet_available() {
-    let h = fee_harness(|_| {}, RETRY_MAX_ATTEMPTS as usize - 1);
+    let h = fee_harness(|_| {}, RECEIPT_RETRY_DELAYS.len());
     h.processor.index_block(CHILD_ROOT).await.unwrap();
     assert_eq!(h.payloads.lock().unwrap().len(), 1);
     assert!(h.provider_asserter.read_q().is_empty());
@@ -1271,8 +1271,14 @@ async fn retries_a_receipt_that_is_not_yet_available() {
 
 #[tokio::test(start_paused = true)]
 async fn missing_receipt_prevents_indexing() {
-    let h = fee_harness(|_| {}, RETRY_MAX_ATTEMPTS as usize);
+    let h = fee_harness(|_| {}, RECEIPT_RETRY_DELAYS.len() + 1);
+    let started = tokio::time::Instant::now();
     let err = h.processor.index_block(CHILD_ROOT).await.unwrap_err();
+    // Every delay was waited: the node had the whole time to catch up.
+    assert_eq!(
+        started.elapsed(),
+        RECEIPT_RETRY_DELAYS.iter().sum::<Duration>()
+    );
     assert!(format!("{err:?}").contains("Receipt for transaction"));
     assert!(h.payloads.lock().unwrap().is_empty());
 }
@@ -1344,7 +1350,7 @@ async fn gets_the_receipts_by_block_hash_when_a_receipt_is_from_another_block() 
 
 #[tokio::test(start_paused = true)]
 async fn missing_block_receipts_by_block_hash_prevent_indexing() {
-    let h = stale_receipt_harness(|_| vec![Value::Null; RETRY_MAX_ATTEMPTS as usize]);
+    let h = stale_receipt_harness(|_| vec![Value::Null; RECEIPT_RETRY_DELAYS.len() + 1]);
 
     let err = h.processor.index_block(CHILD_ROOT).await.unwrap_err();
 

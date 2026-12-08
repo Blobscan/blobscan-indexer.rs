@@ -25,7 +25,11 @@ use futures::{stream, StreamExt, TryStreamExt};
 
 use crate::{
     clients::beacon::types::{Block as BeaconBlock, BlockExecutionPayload, BlockHeader, BlockId},
-    utils::{alloy::BlobTransactionExt, futures::retry_on_none, kzg::compute_blob_proofs},
+    utils::{
+        alloy::BlobTransactionExt,
+        futures::{retry_on_none, retry_on_none_with_delays},
+        kzg::compute_blob_proofs,
+    },
 };
 use tracing::{debug, info, warn, Instrument};
 
@@ -58,6 +62,16 @@ const RETRY_MAX_ATTEMPTS: u32 = 5;
 const RECEIPT_CONCURRENCY: usize = 4;
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(16);
 const RETRY_DELAY: Duration = Duration::from_millis(500);
+/// The waits between the attempts of a receipt request: 7.75s in all, against 2s with
+/// `RETRY_DELAY`. A node of a balanced endpoint can be some seconds behind the one that gave the
+/// block, after a reorg more so; growing waits ask again soon and still give it that time.
+const RECEIPT_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
 
 /// A receipt request to the execution client, with `RECEIPT_TIMEOUT`.
 async fn with_receipt_timeout<T>(
@@ -96,7 +110,7 @@ async fn fetch_receipts(
         .map(|tx| async move {
             let hash = *tx.inner.hash();
 
-            retry_on_none(
+            retry_on_none_with_delays(
                 || {
                     with_receipt_timeout(
                         "eth_getTransactionReceipt",
@@ -106,8 +120,7 @@ async fn fetch_receipts(
                         ),
                     )
                 },
-                RETRY_MAX_ATTEMPTS,
-                RETRY_DELAY,
+                RECEIPT_RETRY_DELAYS,
             )
             .await?
             .with_context(|| format!("Receipt for transaction {hash} not found"))
@@ -132,7 +145,7 @@ async fn fetch_receipts(
         "A receipt is from another block, possibly the node has not followed a reorg yet; getting the receipts of the block by its hash"
     );
 
-    let mut block_receipts: HashMap<B256, ExecutionReceipt> = retry_on_none(
+    let mut block_receipts: HashMap<B256, ExecutionReceipt> = retry_on_none_with_delays(
         || {
             with_receipt_timeout(
                 "eth_getBlockReceipts",
@@ -144,8 +157,7 @@ async fn fetch_receipts(
                     ),
             )
         },
-        RETRY_MAX_ATTEMPTS,
-        RETRY_DELAY,
+        RECEIPT_RETRY_DELAYS,
     )
     .await?
     .with_context(|| format!("Receipts of block {block_hash} not found"))?
