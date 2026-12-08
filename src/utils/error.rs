@@ -1,5 +1,7 @@
 use std::error::Error;
 
+use crate::utils::redact::redact_urls_in;
+
 /// Render an error together with every cause beneath it.
 ///
 /// `{}` on an error prints only its own message. That is usually what you want
@@ -46,7 +48,8 @@ pub fn format_error_chain(err: &dyn Error) -> String {
         }
     }
 
-    out
+    // Last, so that the comparison above sees the messages as they are.
+    redact_urls_in(&out)
 }
 
 #[cfg(test)]

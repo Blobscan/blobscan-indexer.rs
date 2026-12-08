@@ -6,7 +6,8 @@ macro_rules! json_get {
         json_get!($client, $url, $expected, "", $exp_backoff)
     };
     ($client:expr, $url:expr, $expected:ty, $auth_token:expr, $exp_backoff: expr) => {{
-        let url = $url.clone();
+        // Never log `$url` itself: it can carry the endpoint's key (see utils::redact).
+        let url = $crate::utils::redact::redact_url(&$url);
 
         tracing::trace!(method = "GET", url = url.as_str(), "Dispatching API request");
 
@@ -22,7 +23,7 @@ macro_rules! json_get {
             match (|| {
                 let req = req.try_clone().unwrap();
                 async move {
-                    let resp = req.send().await.map_err(|err| -> anyhow::Error { err.into() })?;
+                    let resp = req.send().await.map_err(|err| -> anyhow::Error { err.without_url().into() })?;
                     let status = resp.status();
 
                     // A rate limit or a proxy/upstream failure is transient: retry it
@@ -62,7 +63,7 @@ macro_rules! json_get {
                 }
             }
         } else {
-            match req.send().await {
+            match req.send().await.map_err(reqwest::Error::without_url) {
                 Err(error) => {
                     tracing::warn!(
                         method = "GET",
@@ -112,7 +113,8 @@ macro_rules! json_put {
         json_put!($client, $url, (), $auth_token, $body, $exp_backoff)
     };
     ($client:expr, $url:expr, $expected:ty, $auth_token:expr, $body:expr, $exp_backoff: expr) => {{
-        let url = $url.clone();
+        // Never log `$url` itself: it can carry the endpoint's key (see utils::redact).
+        let url = $crate::utils::redact::redact_url(&$url);
         let body = format!("{:?}", $body);
 
         tracing::trace!(method = "PUT", url = url.as_str(), body, "Dispatching API client request");
@@ -129,9 +131,9 @@ macro_rules! json_put {
                 let req = req.try_clone().unwrap();
 
                 async move {
-                    let resp = req.send().await.map_err(|err| -> anyhow::Error { err.into() })?;
+                    let resp = req.send().await.map_err(|err| -> anyhow::Error { err.without_url().into() })?;
                     let status = resp.status();
-                    let resp_text = resp.text().await.map_err(|err| -> anyhow::Error { err.into() })?;
+                    let resp_text = resp.text().await.map_err(|err| -> anyhow::Error { err.without_url().into() })?;
 
                     if status.is_server_error() || status.as_u16() == 429 {
                         let err = anyhow::anyhow!("{}: {}", status, resp_text);
@@ -167,7 +169,7 @@ macro_rules! json_put {
                 }
             }
         } else {
-            match req.send().await {
+            match req.send().await.map_err(reqwest::Error::without_url) {
                 Err(error) => {
                     tracing::warn!(
                         method = "PUT",
