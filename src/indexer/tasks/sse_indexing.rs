@@ -110,7 +110,16 @@ async fn describe_sse_error(error: reqwest_eventsource::Error) -> String {
     use reqwest_eventsource::Error;
 
     let (summary, response) = match error {
-        Error::InvalidContentType(_, response) | Error::InvalidStatusCode(_, response) => {
+        // A 200 without an event stream: "HTTP 200 OK" alone reads like a success.
+        Error::InvalidContentType(content_type, response) => (
+            format!(
+                "HTTP {}, content-type: {}",
+                response.status(),
+                content_type.to_str().unwrap_or("(not text)")
+            ),
+            Some(response),
+        ),
+        Error::InvalidStatusCode(_, response) => {
             (format!("HTTP {}", response.status()), Some(response))
         }
         other => (other.to_string(), None),
@@ -456,11 +465,23 @@ impl SSEIndexingTask {
                                         });
                                     };
 
-                                    warn!(
-                                        attempt = consecutive_failures,
-                                        "SSE connection failed ({detail}). Resubscribing in {}s…",
-                                        delay.as_secs()
-                                    );
+                                    // One failure that the first resubscription fixes is
+                                    // routine: on hoodi (2026-11-24 to 2026-12-08) all but one
+                                    // of ~135 failures were. WARN only when it fails again, so
+                                    // that the WARN means something.
+                                    if consecutive_failures == 1 {
+                                        info!(
+                                            attempt = consecutive_failures,
+                                            "SSE connection failed ({detail}). Resubscribing in {}s…",
+                                            delay.as_secs()
+                                        );
+                                    } else {
+                                        warn!(
+                                            attempt = consecutive_failures,
+                                            "SSE connection failed ({detail}). Resubscribing in {}s…",
+                                            delay.as_secs()
+                                        );
+                                    }
 
                                     tokio::time::sleep(delay).await;
                                 }
@@ -514,6 +535,21 @@ impl SSEIndexingTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn describes_a_stream_answered_without_an_event_stream() {
+        let url = fake_beacon_node(vec![BAD_CONTENT_TYPE]).await;
+        let response = reqwest::get(url).await.unwrap();
+        let error = reqwest_eventsource::Error::InvalidContentType(
+            response.headers()["content-type"].clone(),
+            response,
+        );
+
+        assert_eq!(
+            describe_sse_error(error).await,
+            "HTTP 200 OK, content-type: application/json, body: {\"message\":\"oops\"}"
+        );
+    }
 
     #[test]
     fn only_connection_level_errors_are_recoverable() {
