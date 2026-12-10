@@ -1279,7 +1279,9 @@ async fn missing_receipt_prevents_indexing() {
 
 #[tokio::test(start_paused = true)]
 async fn rejects_receipts_from_another_transaction_or_block() {
-    for field in ["transactionHash", "blockHash", "blockNumber"] {
+    // A receipt with another block hash is not rejected at once: the receipts of the block come
+    // by its hash (see the `*_by_block_hash` tests).
+    for field in ["transactionHash", "blockNumber"] {
         let h = fee_harness(
             |r| {
                 r[field] = if field == "blockNumber" {
@@ -1297,6 +1299,89 @@ async fn rejects_receipts_from_another_transaction_or_block() {
         );
         assert!(h.payloads.lock().unwrap().is_empty());
     }
+}
+
+/// After a reorg, the node gives the receipt of the transaction in the block that the reorg
+/// removed. `block_receipts` gives the responses to `eth_getBlockReceipts`, from the correct
+/// receipt.
+fn stale_receipt_harness(block_receipts: impl FnOnce(Value) -> Vec<Value>) -> Harness {
+    let mut correct = None;
+    let h = fee_harness(
+        |r| {
+            correct = Some(r.clone());
+            r["blockHash"] = json!(B256::repeat_byte(0xee));
+        },
+        0,
+    );
+    for response in block_receipts(correct.unwrap()) {
+        h.provider_asserter.push_success(&response);
+    }
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn gets_the_receipts_by_block_hash_when_a_receipt_is_from_another_block() {
+    let h = stale_receipt_harness(|correct| {
+        let other_tx = json!({
+            "transactionHash": B256::repeat_byte(0x77),
+            "blockHash": correct["blockHash"],
+            "blockNumber": correct["blockNumber"],
+            "gasUsed": "0x5208",
+            "effectiveGasPrice": "0x10",
+            "status": "0x1",
+        });
+        // The node does not know the block yet, then gives all the receipts of the block.
+        vec![Value::Null, json!([other_tx, correct])]
+    });
+
+    h.processor.index_block(CHILD_ROOT).await.unwrap();
+
+    let payloads = h.payloads.lock().unwrap();
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0]["transactions"][0]["gasUsed"], "0x5208");
+    assert!(h.provider_asserter.read_q().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_block_receipts_by_block_hash_prevent_indexing() {
+    let h = stale_receipt_harness(|_| vec![Value::Null; RETRY_MAX_ATTEMPTS as usize]);
+
+    let err = h.processor.index_block(CHILD_ROOT).await.unwrap_err();
+
+    assert!(format!("{err:?}").contains("Receipts of block"), "{err:?}");
+    assert!(h.payloads.lock().unwrap().is_empty());
+    assert!(h.provider_asserter.read_q().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn block_receipts_by_block_hash_without_the_transaction_prevent_indexing() {
+    let h = stale_receipt_harness(|_| vec![json!([])]);
+
+    let err = h.processor.index_block(CHILD_ROOT).await.unwrap_err();
+
+    assert!(
+        format!("{err:?}").contains("not in the receipts of block"),
+        "{err:?}"
+    );
+    assert!(h.payloads.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn block_receipts_by_block_hash_from_another_block_are_rejected() {
+    let h = stale_receipt_harness(|mut correct| {
+        correct["blockNumber"] = json!("0x1");
+        vec![json!([correct])]
+    });
+
+    let err = h.processor.index_block(CHILD_ROOT).await.unwrap_err();
+
+    assert!(
+        format!("{err:?}").contains("Receipt does not match"),
+        "{err:?}"
+    );
+    assert!(h.payloads.lock().unwrap().is_empty());
+    // The receipt that is rejected is the one by block hash, not the first one.
+    assert!(h.provider_asserter.read_q().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

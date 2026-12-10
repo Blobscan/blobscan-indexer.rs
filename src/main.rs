@@ -6,7 +6,10 @@ use blob_indexer::{
     context::{Context, ContextConfig, SyncingSettings},
     indexer::{Indexer, IndexerResult},
     network::{Network, NetworkName},
-    utils::telemetry::{get_subscriber, init_subscriber},
+    utils::{
+        error::format_error_chain,
+        telemetry::{get_subscriber, init_subscriber},
+    },
 };
 
 use crate::{args::Args, banner::print_banner, env::Environment};
@@ -86,7 +89,9 @@ async fn run() -> AnyhowResult<()> {
 #[tokio::main]
 async fn main() {
     if let Err(err) = run().await {
-        error!("Error: {err:?}");
+        // One line with every cause: `{err:?}` prints the causes on lines of their own, without
+        // the level, and the log collectors that filter by level drop them.
+        error!("Error: {}", format_error_chain(err.as_ref()));
 
         std::process::exit(1);
     }

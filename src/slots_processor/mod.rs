@@ -1,5 +1,6 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
+    future::IntoFuture,
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -13,7 +14,11 @@ use alloy::{
         eip4844::{kzg_to_versioned_hash, HeapBlob},
         BlockId as ExecutionBlockId,
     },
+    network::Ethereum,
     primitives::B256,
+    providers::Provider,
+    rpc::types::Transaction as ExecutionTransaction,
+    transports::TransportError,
 };
 use anyhow::{anyhow, Context as AnyhowContext, Result};
 use futures::{stream, StreamExt, TryStreamExt};
@@ -53,6 +58,112 @@ const RETRY_MAX_ATTEMPTS: u32 = 5;
 const RECEIPT_CONCURRENCY: usize = 4;
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(16);
 const RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// A receipt request to the execution client, with `RECEIPT_TIMEOUT`.
+async fn with_receipt_timeout<T>(
+    method: &str,
+    request: impl IntoFuture<Output = Result<T, TransportError>>,
+) -> Result<T> {
+    tokio::time::timeout(RECEIPT_TIMEOUT, request)
+        .await
+        .with_context(|| format!("{method} request timed out"))?
+        .map_err(anyhow::Error::from)
+}
+
+/// The receipts of the blob transactions of execution block `block_hash`, in the order of
+/// `blob_txs`.
+///
+/// A receipt by transaction hash comes from the block that has the transaction in the chain of
+/// the node that answers. After a reorg, the new block can contain the same transactions as the
+/// block that the reorg removed, and a node that has not followed the reorg yet gives the
+/// receipts of the old block. The endpoints balance the requests between nodes, so this occurs
+/// even when the node that gave the new block knows it. On hoodi, from v0.8.0 (2026-11-15) to
+/// 2026-12-08, almost every reorg stopped the indexer with "Receipt does not match transaction".
+///
+/// The receipts by transaction hash cost less, so they come first. When one of them is from
+/// another block, the receipts of the block come by its hash (`eth_getBlockReceipts`), which does
+/// not depend on the chain of the node. The node can still not know the block: it gives `null`,
+/// and the request is tried again.
+async fn fetch_receipts(
+    provider: &dyn Provider<Ethereum>,
+    blob_txs: &[&ExecutionTransaction],
+    block_hash: B256,
+) -> Result<Vec<ExecutionReceipt>> {
+    // Collected before the stream: with a lazy `map`, the future is not `Send` for every
+    // lifetime, and `tokio::spawn` refuses the processor.
+    let receipt_futures = blob_txs
+        .iter()
+        .map(|tx| async move {
+            let hash = *tx.inner.hash();
+
+            retry_on_none(
+                || {
+                    with_receipt_timeout(
+                        "eth_getTransactionReceipt",
+                        provider.client().request::<_, Option<ExecutionReceipt>>(
+                            "eth_getTransactionReceipt",
+                            (hash,),
+                        ),
+                    )
+                },
+                RETRY_MAX_ATTEMPTS,
+                RETRY_DELAY,
+            )
+            .await?
+            .with_context(|| format!("Receipt for transaction {hash} not found"))
+        })
+        .collect::<Vec<_>>();
+    let receipts = stream::iter(receipt_futures)
+        .buffered(RECEIPT_CONCURRENCY)
+        .try_collect::<Vec<ExecutionReceipt>>()
+        .await?;
+
+    let Some(other_block) = receipts
+        .iter()
+        .map(|receipt| receipt.block_hash)
+        .find(|hash| *hash != block_hash)
+    else {
+        return Ok(receipts);
+    };
+
+    warn!(
+        ?block_hash,
+        receipt_block_hash = ?other_block,
+        "A receipt is from another block, possibly the node has not followed a reorg yet; getting the receipts of the block by its hash"
+    );
+
+    let mut block_receipts: HashMap<B256, ExecutionReceipt> = retry_on_none(
+        || {
+            with_receipt_timeout(
+                "eth_getBlockReceipts",
+                provider
+                    .client()
+                    .request::<_, Option<Vec<ExecutionReceipt>>>(
+                        "eth_getBlockReceipts",
+                        (block_hash,),
+                    ),
+            )
+        },
+        RETRY_MAX_ATTEMPTS,
+        RETRY_DELAY,
+    )
+    .await?
+    .with_context(|| format!("Receipts of block {block_hash} not found"))?
+    .into_iter()
+    .map(|receipt| (receipt.transaction_hash, receipt))
+    .collect();
+
+    blob_txs
+        .iter()
+        .map(|tx| {
+            let hash = *tx.inner.hash();
+
+            block_receipts.remove(&hash).with_context(|| {
+                format!("Receipt for transaction {hash} not in the receipts of block {block_hash}")
+            })
+        })
+        .collect()
+}
 
 /// Whether the beacon node serves `/eth/v1/beacon/blobs` (the default) or only
 /// `/eth/v1/beacon/blob_sidecars`. It depends on the node, not on the network. Measured on the
@@ -419,38 +530,12 @@ impl SlotsProcessor {
 
         // Create entities to be indexed
         let block_entity = Block::try_from((&execution_block, slot))?;
-        let receipt_futures = blob_txs
+        let receipts = fetch_receipts(provider, &blob_txs, execution_block.header.hash).await?;
+        let tx_entities = blob_txs
             .iter()
-            .map(|tx| {
-                let execution_block = &execution_block;
-                async move {
-                    let hash = *tx.inner.hash();
-                    let receipt = retry_on_none(
-                        || async {
-                            tokio::time::timeout(
-                                RECEIPT_TIMEOUT,
-                                provider.client().request::<_, Option<ExecutionReceipt>>(
-                                    "eth_getTransactionReceipt",
-                                    (hash,),
-                                ),
-                            )
-                            .await
-                            .context("Receipt request timed out")?
-                            .map_err(anyhow::Error::from)
-                        },
-                        RETRY_MAX_ATTEMPTS,
-                        RETRY_DELAY,
-                    )
-                    .await?
-                    .with_context(|| format!("Receipt for transaction {hash} not found"))?;
-                    BlobscanTransaction::try_from((*tx, execution_block, &receipt))
-                }
-            })
-            .collect::<Vec<_>>();
-        let tx_entities = stream::iter(receipt_futures)
-            .buffered(RECEIPT_CONCURRENCY)
-            .try_collect::<Vec<_>>()
-            .await?;
+            .zip(&receipts)
+            .map(|(tx, receipt)| BlobscanTransaction::try_from((*tx, &execution_block, receipt)))
+            .collect::<Result<Vec<_>>>()?;
 
         // Blobscan stores and serves the KZG proof of each blob, but `/eth/v1/beacon/blobs` does
         // not give it. Compute it here, after the block and transaction conversions, because

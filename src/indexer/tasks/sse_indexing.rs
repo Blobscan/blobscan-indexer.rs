@@ -63,7 +63,11 @@ pub enum SSEIndexingError {
     #[error(transparent)]
     EventDeserializationFailure(#[from] serde_json::Error),
     #[error("failed to handle event \"{event}\": {error}")]
-    EventHandlingError { event: String, error: anyhow::Error },
+    EventHandlingError {
+        event: String,
+        #[source]
+        error: anyhow::Error,
+    },
 }
 
 /// A connection-level failure the beacon node or a proxy in front of it can cause
