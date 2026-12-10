@@ -51,7 +51,7 @@ const SSE_ERROR_BODY_MAX_BYTES: usize = 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum SSEIndexingError {
     #[error("an error ocurred while receiving events from the SSE stream: {0}")]
-    ConnectionFailure(#[from] reqwest_eventsource::Error),
+    ConnectionFailure(reqwest_eventsource::Error),
     #[error("SSE stream unavailable after {attempts} consecutive failures: {detail}")]
     Unavailable { attempts: u32, detail: String },
     #[error("failed to subscribe to SSE stream: {0}")]
@@ -64,6 +64,23 @@ pub enum SSEIndexingError {
     EventDeserializationFailure(#[from] serde_json::Error),
     #[error("failed to handle event \"{event}\": {error}")]
     EventHandlingError { event: String, error: anyhow::Error },
+}
+
+/// A transport error prints the URL of the stream, and the URL of the beacon endpoint can carry
+/// its key.
+fn without_url(error: reqwest_eventsource::Error) -> reqwest_eventsource::Error {
+    match error {
+        reqwest_eventsource::Error::Transport(error) => {
+            reqwest_eventsource::Error::Transport(error.without_url())
+        }
+        other => other,
+    }
+}
+
+impl From<reqwest_eventsource::Error> for SSEIndexingError {
+    fn from(error: reqwest_eventsource::Error) -> Self {
+        SSEIndexingError::ConnectionFailure(without_url(error))
+    }
 }
 
 /// A connection-level failure the beacon node or a proxy in front of it can cause
@@ -113,7 +130,7 @@ async fn describe_sse_error(error: reqwest_eventsource::Error) -> String {
         Error::InvalidContentType(_, response) | Error::InvalidStatusCode(_, response) => {
             (format!("HTTP {}", response.status()), Some(response))
         }
-        other => (other.to_string(), None),
+        other => (without_url(other).to_string(), None),
     };
 
     match response {

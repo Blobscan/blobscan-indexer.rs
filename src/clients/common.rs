@@ -20,9 +20,9 @@ pub struct ErrorResponse {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    /// Reqwest Error
+    /// Reqwest Error, without its URL (see the `From` below).
     #[error(transparent)]
-    Reqwest(#[from] reqwest::Error),
+    Reqwest(reqwest::Error),
 
     /// API Error
     #[error("API usage error: {0}")]
@@ -39,6 +39,14 @@ pub enum ClientError {
     /// Serde Json deser Error
     #[error("{0}")]
     SerdeError(#[from] serde_json::Error),
+}
+
+/// A reqwest error prints the URL of the request, and the URL of an endpoint can carry its key.
+/// Every `ClientError` ends up in a log, so the URL goes here.
+impl From<reqwest::Error> for ClientError {
+    fn from(error: reqwest::Error) -> Self {
+        ClientError::Reqwest(error.without_url())
+    }
 }
 
 /// API Response
@@ -105,5 +113,30 @@ impl Display for ErrorResponse {
             self.code,
             self.message.as_deref().unwrap_or(""),
         ))
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::ClientError;
+
+    /// A reqwest error prints its URL ("error sending request for url (...)"). The key in the
+    /// path of an endpoint must not reach the message of the `ClientError`.
+    #[tokio::test]
+    async fn a_reqwest_error_does_not_carry_the_endpoint_key() {
+        let key = "0123456789abcdef0123456789abcdef01234567";
+        // Port 1 on localhost: the connection is refused at once.
+        let error = reqwest::get(format!("http://127.0.0.1:1/{key}/eth/v1/node/version"))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains(key),
+            "the test needs a URL in the error"
+        );
+
+        let error = ClientError::from(error);
+
+        assert!(!error.to_string().contains(key), "{error}");
+        assert!(!format!("{error:?}").contains(key), "{error:?}");
     }
 }
